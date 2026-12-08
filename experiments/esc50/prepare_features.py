@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -18,7 +19,10 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from fdlp import extract_all
+from fdlp import ARSolver, extract_all
+
+
+DEFAULT_CACHE_DIR = Path(__file__).resolve().parent / "cache"
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -32,8 +36,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--cache-dir",
         type=Path,
-        default=Path(__file__).resolve().parent / "cache",
+        default=DEFAULT_CACHE_DIR,
         help="Directory for generated NumPy feature arrays.",
+    )
+    parser.add_argument(
+        "--nbands",
+        type=int,
+        default=36,
+        help="Number of Mel sub-bands for Log-Mel and FDLP extraction (default: 36).",
     )
     parser.add_argument(
         "--workers",
@@ -50,10 +60,22 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _copy_if_present(src: Path, dst: Path) -> None:
+    if src.is_file() and not dst.exists():
+        shutil.copy2(src, dst)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
+    if args.nbands < 2:
+        raise ValueError("--nbands must be at least 2")
+
     dataset_dir = args.dataset_dir.expanduser().resolve()
     cache_dir = args.cache_dir.expanduser().resolve()
+    default_cache = DEFAULT_CACHE_DIR.expanduser().resolve()
+    nbands = args.nbands
+    ar_solver: ARSolver = args.ar_solver
+
     cache_names = ("X_raw.npy", "X_mel.npy", "X_fdlp.npy", "y.npy", "folds.npy", "esc10.npy")
     cache_paths = [cache_dir / name for name in cache_names]
     if all(path.is_file() for path in cache_paths):
@@ -81,18 +103,40 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     start = time.time()
     cache_dir.mkdir(parents=True, exist_ok=True)
-    results = Parallel(n_jobs=args.workers)(
-        delayed(extract_all)(path, ar_solver=args.ar_solver)
-        for path in tqdm(audio_paths, total=len(audio_paths), desc="Extracting ESC-50")
+
+    # Reuse existing base arrays when building a band-specific cache directory
+    if cache_dir != default_cache:
+        for base_name in ("X_raw.npy", "y.npy", "folds.npy", "esc10.npy"):
+            _copy_if_present(default_cache / base_name, cache_dir / base_name)
+        if nbands == 36:
+            _copy_if_present(default_cache / "X_mel.npy", cache_dir / "X_mel.npy")
+
+    need_raw_and_mel = not (
+        (cache_dir / "X_raw.npy").is_file() and (cache_dir / "X_mel.npy").is_file()
     )
 
-    np.save(cache_dir / "X_raw.npy", np.stack([item[0] for item in results]).astype(np.float32))
-    np.save(cache_dir / "X_mel.npy", np.stack([item[1] for item in results]).astype(np.float32))
+    results = Parallel(n_jobs=args.workers)(
+        delayed(extract_all)(path, ar_solver=ar_solver, nbands=nbands)
+        for path in tqdm(
+            audio_paths,
+            total=len(audio_paths),
+            desc=f"Extracting ESC-50 (nbands={nbands})",
+        )
+    )
+
+    if need_raw_and_mel:
+        np.save(cache_dir / "X_raw.npy", np.stack([item[0] for item in results]).astype(np.float32))
+        np.save(cache_dir / "X_mel.npy", np.stack([item[1] for item in results]).astype(np.float32))
     np.save(cache_dir / "X_fdlp.npy", np.stack([item[2] for item in results]).astype(np.float32))
-    np.save(cache_dir / "y.npy", metadata["target"].to_numpy(dtype=np.int64))
-    np.save(cache_dir / "folds.npy", metadata["fold"].to_numpy(dtype=np.int64))
-    np.save(cache_dir / "esc10.npy", metadata["esc10"].to_numpy(dtype=bool))
-    print(f"Saved ESC-50 caches to {cache_dir} in {time.time() - start:.1f}s")
+
+    if not (cache_dir / "y.npy").is_file():
+        np.save(cache_dir / "y.npy", metadata["target"].to_numpy(dtype=np.int64))
+    if not (cache_dir / "folds.npy").is_file():
+        np.save(cache_dir / "folds.npy", metadata["fold"].to_numpy(dtype=np.int64))
+    if not (cache_dir / "esc10.npy").is_file():
+        np.save(cache_dir / "esc10.npy", metadata["esc10"].to_numpy(dtype=bool))
+
+    print(f"Saved ESC-50 caches (nbands={nbands}) to {cache_dir} in {time.time() - start:.1f}s")
 
 
 if __name__ == "__main__":

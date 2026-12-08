@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from tqdm import tqdm
 
 # ==============================================================================
@@ -25,22 +26,38 @@ DATASET_DIR = os.path.join(SCRIPT_DIR, "data", "ESC-50-master")
 REP_LABELS = {
     "mel": "Log-Mel (2D CNN)",
     "fdlp": "FDLP (2D CNN)",
+    "fusion": "Log-Mel + FDLP Fusion (2D CNN)",
 }
 
-# Tuple format:
-# (sweep_tag, modes, epochs, lr, weight_decay, channels, dropout, pooling, label_smoothing, use_norm, use_specaug, freq_mask_max)
-#CONFIGS = [
-# --- RAVDESS: Log-Mel fine-tuning with Avg+Max pooling & label smoothing ---
-#    ("ravdess_mel_e80_do45_avg_ls0",      ("mel",),  80, 1e-3, 5e-4, (64, 128, 256, 512), 0.45, "avg",     0.0,  True, False, 4),
-#    ("ravdess_mel_e80_do45_avgmax_ls005", ("mel",),  80, 1e-3, 5e-4, (64, 128, 256, 512), 0.45, "avg+max", 0.05, True, False, 4),
-#    ("ravdess_mel_e80_do42_avgmax_ls005", ("mel",),  80, 1e-3, 5e-4, (64, 128, 256, 512), 0.42, "avg+max", 0.05, True, False, 4),
+# Tuple format for each entry in CONFIGS (12 elements):
+#   (sweep_tag, modes, epochs, lr, weight_decay, channels, dropout,
+#    pooling, label_smoothing, use_norm, use_specaug, freq_mask_max)
 #
-#    # --- RAVDESS: FDLP fine-tuning with norm=True, Avg+Max pooling & label smoothing ---
-#    ("ravdess_fdlp_e80_do35_avgmax_ls005",("fdlp",), 80, 1e-3, 1e-4, (64, 128, 256, 512), 0.35, "avg+max", 0.05, True, False, 4),
-#    ("ravdess_fdlp_e80_do35_avgmax_ls0",  ("fdlp",), 80, 1e-3, 1e-4, (64, 128, 256, 512), 0.35, "avg+max", 0.0,  True, False, 4),
-#]
-
-#--- ESC-50 EQUIVALENT BLOCK (Swap in when running inside env_esc50) ---
+# What each field in the tuple does:
+#   1. sweep_tag (str): Base prefix used to build the experiment name in logs.
+#   2. modes (tuple[str, ...]): Feature representations to train/evaluate in this
+#        config (e.g., ("fdlp",), ("mel",), or both).
+#   3. epochs (int): Number of training epochs per cross-validation fold.
+#   4. lr (float): Initial learning rate for AdamW (decayed via CosineAnnealingLR).
+#   5. weight_decay (float): L2 weight decay regularization strength in AdamW.
+#   6. channels (tuple[int, ...]): Output channel widths for each 2D conv stage in
+#        TunableCNN2D (e.g., (64, 128, 256, 512)).
+#   7. dropout (float): Dropout probability applied before the final linear layer.
+#   8. pooling (str): Global spatial pooling mode after conv layers ("avg",
+#        "max", or "avg+max" concatenation).
+#   9. label_smoothing (float): Label smoothing factor passed to CrossEntropyLoss
+#        (0.0 disables smoothing).
+#  10. use_norm (bool): Whether to per-fold standardize features to zero mean and
+#        unit variance (clipped to [-10, 10]) before training/eval.
+#  11. use_specaug (bool): Whether to apply SpecAugment frequency and time
+#        masking on training batches.
+#  12. freq_mask_max (int): Maximum number of frequency bins masked per batch
+#        when use_specaug is True.
+#
+# Note: Band count (nbands) is set when generating feature caches via
+# prepare_features.py --nbands <N> (and passed as nbands / cache_dir when
+# calling run_experiment(...) from run_overnight_all.py), rather than stored
+# inside legacy 12-element CONFIGS tuples.
 CONFIGS = [
     ("esc50_fdlp_e80_do40_avgmax_ls005",  ("fdlp",), 80, 1e-3, 5e-4, (64, 128, 256, 512), 0.40, "avg+max", 0.05, False, False, 4),
     ("esc50_fdlp_e80_do35_avgmax_ls005",  ("fdlp",), 80, 1e-3, 1e-4, (64, 128, 256, 512), 0.35, "avg+max", 0.05, False, False, 4),
@@ -54,9 +71,9 @@ DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 # ==============================================================================
 # 2. DATA, NORMALIZATION, AUGMENTATION & TUNABLE MODEL
 # ==============================================================================
-def load_dataset_meta():
-    y_path = os.path.join(CACHE_DIR, "y.npy")
-    folds_path = os.path.join(CACHE_DIR, "folds.npy")
+def load_dataset_meta(cache_dir=CACHE_DIR):
+    y_path = os.path.join(cache_dir, "y.npy")
+    folds_path = os.path.join(cache_dir, "folds.npy")
     if os.path.exists(y_path) and os.path.exists(folds_path):
         y_arr = np.load(y_path, mmap_mode="r")
         folds_arr = np.load(folds_path, mmap_mode="r")
@@ -168,6 +185,66 @@ class TunableCNN2D(nn.Module):
         return self.head(pooled)
 
 
+class FusionCNN2D(nn.Module):
+    def __init__(
+        self,
+        num_classes,
+        fusion_type="gated",
+        channels=(64, 128, 256, 512),
+        dropout=0.40,
+        pooling="avg+max",
+    ):
+        super().__init__()
+        if fusion_type not in {"gated", "concat"}:
+            raise ValueError(f"Unsupported fusion_type: {fusion_type!r}")
+        self.fusion_type = fusion_type
+        self.mel_branch = TunableCNN2D(1, num_classes, channels=channels, dropout=dropout, pooling=pooling)
+        self.fdlp_branch = TunableCNN2D(1, num_classes, channels=channels, dropout=dropout, pooling=pooling)
+
+        feat_dim = self.mel_branch.head[2].in_features
+        if fusion_type == "gated":
+            self.gate = nn.Sequential(
+                nn.Linear(feat_dim * 2, feat_dim),
+                nn.Sigmoid(),
+            )
+            fused_dim = feat_dim
+        else:
+            fused_dim = feat_dim * 2
+
+        self.classifier = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(fused_dim, num_classes),
+        )
+
+    def _pool_features(self, branch, x):
+        feat = branch.features(x)
+        parts = []
+        if branch.avg_pool is not None:
+            parts.append(branch.avg_pool(feat).flatten(1))
+        if branch.max_pool is not None:
+            parts.append(branch.max_pool(feat).flatten(1))
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+
+    def forward(self, x):
+        if isinstance(x, (tuple, list)):
+            x_mel, x_fdlp = x
+        else:
+            x_mel, x_fdlp = x[:, 0:1], x[:, 1:2]
+
+        f_mel = self._pool_features(self.mel_branch, x_mel)
+        f_fdlp = self._pool_features(self.fdlp_branch, x_fdlp)
+        if f_mel.shape[-1] != f_fdlp.shape[-1]:
+            f_fdlp = F.interpolate(f_fdlp.unsqueeze(1), size=f_mel.shape[-1], mode="linear", align_corners=False).squeeze(1)
+
+        if self.fusion_type == "gated":
+            gate_w = self.gate(torch.cat([f_mel, f_fdlp], dim=1))
+            fused = gate_w * f_mel + (1.0 - gate_w) * f_fdlp
+        else:
+            fused = torch.cat([f_mel, f_fdlp], dim=1)
+
+        return self.classifier(fused)
+
+
 # ==============================================================================
 # 3. FOLD LOOP & LOGGING
 # ==============================================================================
@@ -240,7 +317,25 @@ def append_records(new_recs):
     return df
 
 
-def main():
+def run_experiment(
+    exp_name=None,
+    sweep_tag="esc50_sweep",
+    modes=("fdlp",),
+    mode=None,
+    fusion_type="gated",
+    epochs=80,
+    lr=1e-3,
+    weight_decay=1e-4,
+    channels=(64, 128, 256, 512),
+    dropout=0.35,
+    pooling="avg+max",
+    label_smoothing=0.05,
+    norm=True,
+    specaug=False,
+    freq_mask_max=4,
+    cache_dir=None,
+    nbands=None,
+):
     if not torch.cuda.is_available():
         raise RuntimeError(
             "The ESC-50 sweep requires a CUDA-enabled PyTorch install and GPU. "
@@ -249,13 +344,143 @@ def main():
     global DEVICE
     DEVICE = torch.device("cuda")
 
-    valid_idx, y_sub, folds_sub, num_classes = load_dataset_meta()
-    src_map = {
-        "mel": np.load(os.path.join(CACHE_DIR, "X_mel.npy"), mmap_mode="r"),
-        "fdlp": np.load(os.path.join(CACHE_DIR, "X_fdlp.npy"), mmap_mode="r"),
-    }
-    unique_folds = np.sort(np.unique(folds_sub))
+    resolved_cache = os.fspath(cache_dir) if cache_dir is not None else CACHE_DIR
+    target_modes = (mode,) if mode is not None else tuple(modes)
+    channels = tuple(channels)
 
+    valid_idx, y_sub, folds_sub, num_classes = load_dataset_meta(resolved_cache)
+    needed_arrays = {"mel", "fdlp"} if "fusion" in target_modes else set(target_modes)
+    src_map = {}
+    for m in needed_arrays:
+        arr_path = os.path.join(resolved_cache, f"X_{m}.npy")
+        if not os.path.exists(arr_path):
+            raise FileNotFoundError(f"Missing feature array: {arr_path}")
+        src_map[m] = np.load(arr_path, mmap_mode="r")
+
+    inferred_nbands = nbands
+    if inferred_nbands is None and src_map:
+        first_arr = next(iter(src_map.values()))
+        if first_arr.ndim >= 3:
+            inferred_nbands = int(first_arr.shape[-2])
+
+    base_name = exp_name or (
+        f"{sweep_tag}_ch{'-'.join(map(str, channels))}_do{dropout}"
+        f"_pool-{pooling}_ls{label_smoothing}_norm{int(norm)}"
+    )
+    unique_folds = np.sort(np.unique(folds_sub))
+    batch_recs = []
+
+    for m in target_modes:
+        if m not in REP_LABELS:
+            raise ValueError(f"Unsupported ESC-50 mode: {m!r}")
+        rep_label = REP_LABELS[m]
+        run_name = base_name if len(target_modes) == 1 else f"{base_name}_{m}"
+        t0 = time.time()
+        fold_accs = []
+
+        for fold in unique_folds:
+            tr_mask = folds_sub != fold
+            te_mask = folds_sub == fold
+            tr_i, te_i = valid_idx[tr_mask], valid_idx[te_mask]
+
+            if m == "fusion":
+                mel_tr, mel_te = standardize_fold_pair(
+                    _to_nchw(src_map["mel"][tr_i]),
+                    _to_nchw(src_map["mel"][te_i]),
+                    use_norm=norm,
+                )
+                fdlp_tr, fdlp_te = standardize_fold_pair(
+                    _to_nchw(src_map["fdlp"][tr_i]),
+                    _to_nchw(src_map["fdlp"][te_i]),
+                    use_norm=norm,
+                )
+                x_tr = np.concatenate([mel_tr, fdlp_tr], axis=1)
+                x_te = np.concatenate([mel_te, fdlp_te], axis=1)
+                del mel_tr, mel_te, fdlp_tr, fdlp_te
+                model = FusionCNN2D(
+                    num_classes=num_classes,
+                    fusion_type=fusion_type,
+                    channels=channels,
+                    dropout=dropout,
+                    pooling=pooling,
+                ).to(DEVICE)
+            else:
+                x_tr, x_te = standardize_fold_pair(
+                    _to_nchw(src_map[m][tr_i]),
+                    _to_nchw(src_map[m][te_i]),
+                    use_norm=norm,
+                )
+                model = TunableCNN2D(
+                    in_channels=x_tr.shape[1],
+                    num_classes=num_classes,
+                    channels=channels,
+                    dropout=dropout,
+                    pooling=pooling,
+                ).to(DEVICE)
+
+            X_tr_g = torch.from_numpy(np.ascontiguousarray(x_tr)).to(DEVICE)
+            X_te_g = torch.from_numpy(np.ascontiguousarray(x_te)).to(DEVICE)
+            y_tr_g = torch.from_numpy(y_sub[tr_mask]).long().to(DEVICE)
+            y_te_g = torch.from_numpy(y_sub[te_mask]).long().to(DEVICE)
+            del x_tr, x_te
+
+            best_acc = run_one_fold(
+                model,
+                X_tr_g,
+                y_tr_g,
+                X_te_g,
+                y_te_g,
+                f"{run_name} | {m} | F{fold}",
+                epochs=epochs,
+                lr=lr,
+                weight_decay=weight_decay,
+                use_specaug=specaug,
+                freq_mask_max=f_mask,
+                label_smoothing=label_smoothing,
+            )
+            fold_accs.append(round(best_acc, 4))
+
+            del model, X_tr_g, X_te_g, y_tr_g, y_te_g
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        torch.cuda.synchronize()
+        elapsed = round(time.time() - t0, 2)
+        mean_acc = round(float(np.mean(fold_accs)), 4)
+        std_acc = round(float(np.std(fold_accs)), 4)
+        print(f"[{run_name}] {rep_label}: {mean_acc:.2f}% +/- {std_acc:.2f}% ({elapsed}s)")
+
+        batch_recs.append({
+            "exp_name": run_name,
+            "representation": rep_label,
+            "mode": m,
+            "fusion_type": fusion_type if m == "fusion" else None,
+            "nbands": inferred_nbands,
+            "cache_dir": resolved_cache,
+            "mean_acc": mean_acc,
+            "std_acc": std_acc,
+            "elapsed_sec": elapsed,
+            "fold_accs": fold_accs,
+            "epochs": epochs,
+            "batch_size": BATCH_SIZE,
+            "lr": lr,
+            "weight_decay": wd if (wd := weight_decay) is not None else 1e-4,
+            "channels": str(channels),
+            "dropout": dropout,
+            "pooling": pooling,
+            "label_smoothing": label_smoothing,
+            "norm": norm,
+            "specaug": specaug,
+            "freq_mask_max": f_mask,
+            "esc10_only": USE_ESC10_ONLY,
+        })
+
+    df_all = append_records(batch_recs)
+    print(f"Saved {len(batch_recs)} runs -> {LOG_CSV} (total rows: {len(df_all)})\n")
+    return batch_recs
+
+
+def main():
     for (
         sweep_tag,
         modes,
@@ -270,90 +495,21 @@ def main():
         use_specaug,
         f_mask,
     ) in CONFIGS:
-        exp_name = (
-            f"{sweep_tag}_ch{'-'.join(map(str, channels))}_do{dropout}"
-            f"_pool-{pooling}_ls{label_smoothing}_norm{int(use_norm)}"
+        run_experiment(
+            sweep_tag=sweep_tag,
+            modes=modes,
+            epochs=epochs,
+            lr=lr,
+            weight_decay=wd,
+            channels=channels,
+            dropout=dropout,
+            pooling=pooling,
+            label_smoothing=label_smoothing,
+            norm=use_norm,
+            specaug=use_specaug,
+            freq_mask_max=f_mask,
+            cache_dir=CACHE_DIR,
         )
-        batch_recs = []
-
-        for mode in modes:
-            rep_label = REP_LABELS[mode]
-            t0 = time.time()
-            fold_accs = []
-            for fold in unique_folds:
-                tr_mask = folds_sub != fold
-                te_mask = folds_sub == fold
-                tr_i, te_i = valid_idx[tr_mask], valid_idx[te_mask]
-
-                x_tr, x_te = standardize_fold_pair(
-                    _to_nchw(src_map[mode][tr_i]),
-                    _to_nchw(src_map[mode][te_i]),
-                    use_norm=use_norm,
-                )
-                model = TunableCNN2D(
-                    in_channels=x_tr.shape[1],
-                    num_classes=num_classes,
-                    channels=channels,
-                    dropout=dropout,
-                    pooling=pooling,
-                ).to(DEVICE)
-
-                X_tr_g = torch.from_numpy(np.ascontiguousarray(x_tr)).to(DEVICE)
-                X_te_g = torch.from_numpy(np.ascontiguousarray(x_te)).to(DEVICE)
-                y_tr_g = torch.from_numpy(y_sub[tr_mask]).long().to(DEVICE)
-                y_te_g = torch.from_numpy(y_sub[te_mask]).long().to(DEVICE)
-                del x_tr, x_te
-
-                best_acc = run_one_fold(
-                    model,
-                    X_tr_g,
-                    y_tr_g,
-                    X_te_g,
-                    y_te_g,
-                    f"{exp_name} | {mode} | F{fold}",
-                    epochs=epochs,
-                    lr=lr,
-                    weight_decay=wd,
-                    use_specaug=use_specaug,
-                    freq_mask_max=f_mask,
-                    label_smoothing=label_smoothing,
-                )
-                fold_accs.append(round(best_acc, 4))
-
-                del model, X_tr_g, X_te_g, y_tr_g, y_te_g
-                gc.collect()
-                torch.cuda.empty_cache()
-
-            torch.cuda.synchronize()
-            elapsed = round(time.time() - t0, 2)
-            mean_acc = round(float(np.mean(fold_accs)), 4)
-            std_acc = round(float(np.std(fold_accs)), 4)
-            print(f"[{exp_name}] {rep_label}: {mean_acc:.2f}% +/- {std_acc:.2f}% ({elapsed}s)")
-
-            batch_recs.append({
-                "exp_name": exp_name,
-                "representation": rep_label,
-                "mode": mode,
-                "mean_acc": mean_acc,
-                "std_acc": std_acc,
-                "elapsed_sec": elapsed,
-                "fold_accs": fold_accs,
-                "epochs": epochs,
-                "batch_size": BATCH_SIZE,
-                "lr": lr,
-                "weight_decay": wd,
-                "channels": str(channels),
-                "dropout": dropout,
-                "pooling": pooling,
-                "label_smoothing": label_smoothing,
-                "norm": use_norm,
-                "specaug": use_specaug,
-                "freq_mask_max": f_mask,
-                "esc10_only": USE_ESC10_ONLY,
-            })
-
-        df_all = append_records(batch_recs)
-        print(f"Saved {len(batch_recs)} runs -> {LOG_CSV} (total rows: {len(df_all)})\n")
 
 
 if __name__ == "__main__":

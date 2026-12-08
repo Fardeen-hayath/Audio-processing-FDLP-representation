@@ -41,6 +41,12 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Directory for generated NumPy feature arrays.",
     )
     parser.add_argument(
+        "--nbands",
+        type=int,
+        default=N_BANDS,
+        help=f"Number of Mel sub-bands for Log-Mel and FDLP (default: {N_BANDS}).",
+    )
+    parser.add_argument(
         "--include-non-speech",
         action="store_true",
         help="Include song files; by default only modality 03 speech is used.",
@@ -75,7 +81,11 @@ def load_and_fix_audio(wav_path: Path) -> np.ndarray:
     return resampled.astype(np.float32)
 
 
-def extract_pair(audio: np.ndarray, ar_solver: ARSolver) -> tuple[np.ndarray, np.ndarray]:
+def extract_pair(
+    audio: np.ndarray,
+    ar_solver: ARSolver,
+    nbands: int = N_BANDS,
+) -> tuple[np.ndarray, np.ndarray]:
     _, mel_spectrum, _ = melfcc_python(
         audio,
         sr=SAMPLE_RATE,
@@ -83,14 +93,14 @@ def extract_pair(audio: np.ndarray, ar_solver: ARSolver) -> tuple[np.ndarray, np
         hoptime=0.010,
         minfreq=0,
         maxfreq=SAMPLE_RATE // 2,
-        nbands=N_BANDS,
+        nbands=nbands,
     )
     log_mel = np.log(np.maximum(mel_spectrum, 1e-10))
     log_mel = librosa.util.fix_length(log_mel, size=TARGET_FRAMES, axis=1)
 
     pcm_samples = (audio[np.newaxis, :] * (2**15)).astype(np.float64)
     fdlp_features = generate_env_feats(
-        pcm_samples, sr=SAMPLE_RATE, nochan=1, ar_solver=ar_solver
+        pcm_samples, sr=SAMPLE_RATE, nochan=1, ar_solver=ar_solver, nbands=nbands
     )
     log_fdlp = np.log(np.maximum(fdlp_features, 1e-12))
     log_fdlp = librosa.util.fix_length(log_fdlp, size=TARGET_FRAMES, axis=1)
@@ -116,6 +126,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     folds = []
     skipped = 0
     ar_solver: ARSolver = args.ar_solver
+    nbands = args.nbands
 
     for index, wav_path in enumerate(wav_files, start=1):
         parts = wav_path.stem.split("-")
@@ -131,7 +142,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         actor_id = int(parts[6])
         fold_id = ((actor_id - 1) % 5) + 1
         audio = load_and_fix_audio(wav_path)
-        mel, fdlp = extract_pair(audio, ar_solver)
+        mel, fdlp = extract_pair(audio, ar_solver, nbands=nbands)
         mel_features.append(mel)
         fdlp_features.append(fdlp)
         labels.append(emotion)
@@ -149,7 +160,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     np.save(cache_dir / "y.npy", np.asarray(labels, dtype=np.int64))
     np.save(cache_dir / "folds.npy", np.asarray(folds, dtype=np.int64))
     print(
-        f"Saved {len(labels)} samples to {cache_dir} "
+        f"Saved {len(labels)} samples (nbands={nbands}) to {cache_dir} "
         f"(skipped {skipped}; five actor-disjoint folds)."
     )
 

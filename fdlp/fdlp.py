@@ -284,6 +284,7 @@ def fdlpfit_full_sig_vAR(
     npts: Optional[int] = None,
     nochan: int = 1,
     ar_solver: ARSolver = "normal_eq",
+    nbands: int = 36,
 ) -> np.ndarray:
     """
     Decomposes the DCT of the signal into sub-bands and computes all-pole Hilbert envelopes.
@@ -295,7 +296,7 @@ def fdlpfit_full_sig_vAR(
     x_dct = dct(x, axis=1, norm="ortho")
 
     # 2. Sub-band filter weights
-    wts, idx = melweights_mod(flen, sr, nbands=36, dB=dB)
+    wts, idx = melweights_mod(flen, sr, nbands=nbands, dB=dB)
     factor = 300
     fp = max(round(flen / factor), 1)
     wts, idx = bandlimit_wtsremoval(wts, idx, flen, sr, 0, sr / 2.0)
@@ -333,6 +334,7 @@ def fdlp_env_comp_100hz(
     do_gain_norm: bool = False,
     nochan: int = 1,
     ar_solver: ARSolver = "normal_eq",
+    nbands: int = 36,
 ) -> np.ndarray:
     """
     Extracts short-term integrated sub-band energy from the FDLP envelope (100 Hz frame rate).
@@ -351,7 +353,15 @@ def fdlp_env_comp_100hz(
     npts = int(np.floor(fdlplen / factor))
 
     ENV = fdlpfit_full_sig_vAR(
-        x, sr, dB, do_gain_norm, "mel", npts, nochan, ar_solver=ar_solver
+        x,
+        sr,
+        dB,
+        do_gain_norm,
+        "mel",
+        npts,
+        nochan,
+        ar_solver=ar_solver,
+        nbands=nbands,
     )
     ENV = np.array(ENV).T
     nb = ENV.shape[0]
@@ -374,6 +384,7 @@ def generate_env_feats(
     sr: int = 16000,
     nochan: int = 1,
     ar_solver: ARSolver = "normal_eq",
+    nbands: int = 36,
 ) -> np.ndarray:
     """
     Extract FDLP envelope energies from channel-first audio samples.
@@ -413,7 +424,14 @@ def generate_env_feats(
             continue
 
         temp = fdlp_env_comp_100hz(
-            x, sr, ceps, True, do_gain_norm, nochan, ar_solver=ar_solver
+            x,
+            sr,
+            ceps,
+            True,
+            do_gain_norm,
+            nochan,
+            ar_solver=ar_solver,
+            nbands=nbands,
         )
         cepstra.append(temp)
 
@@ -428,6 +446,7 @@ def aud_feats_no_vad_3Channel(
     outfile: Union[str, os.PathLike],
     fs: int = 16000,
     ar_solver: ARSolver = "normal_eq",
+    nbands: int = 36,
 ) -> np.ndarray:
     """
     Main entry point for extracting FDLP features from a .wav audio file.
@@ -448,7 +467,9 @@ def aud_feats_no_vad_3Channel(
     samples = (y1.T * (2 ** 15)).astype(np.float64)
     nochan = samples.shape[0]
 
-    cepstra = generate_env_feats(samples, fs, nochan, ar_solver=ar_solver)
+    cepstra = generate_env_feats(
+        samples, fs, nochan, ar_solver=ar_solver, nbands=nbands
+    )
     cepstra = np.log(np.maximum(cepstra, 1e-12))
 
     # Save features as numpy binary (.npy)
@@ -503,6 +524,7 @@ def melfcc_python(
 def process_list(
     in_list: Union[str, os.PathLike],
     ar_solver: ARSolver = "normal_eq",
+    nbands: int = 36,
 ) -> Dict[str, np.ndarray]:
     """
     Processes each audio entry specified in the batch list.
@@ -512,7 +534,7 @@ def process_list(
     for i, row in df.iterrows():
         print(f"Processing {i + 1} of {len(df)}: {row['xaa']} ...")
         feats = aud_feats_no_vad_3Channel(
-            row["xaa"], row["xab"], row["xac"], ar_solver=ar_solver
+            row["xaa"], row["xab"], row["xac"], ar_solver=ar_solver, nbands=nbands
         )
         results[row["xaa"]] = feats
     return results
@@ -523,20 +545,22 @@ def extract_all(
     target_sr: int = 16000,
     target_frames: int = 500,
     ar_solver: ARSolver = "normal_eq",
+    nbands: int = 36,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Load a five-second clip and return its waveform, log-Mel and log-FDLP data.
 
     Args:
-    wav_path: Audio file path.
-    target_sr: Sample rate used for feature extraction.
-    target_frames: Number of output frames for both feature matrices.
-    ar_solver: ``"normal_eq"`` (default) or ``"lstsq"`` for AR fitting.
+        wav_path: Audio file path.
+        target_sr: Sample rate used for feature extraction.
+        target_frames: Number of output frames for both feature matrices.
+        ar_solver: ``"normal_eq"`` (default) or ``"lstsq"`` for AR fitting.
+        nbands: Number of Mel sub-bands for both log-Mel and log-FDLP features.
 
     Returns:
-    - raw waveform (float32, shape (target_sr * 5,))
-    - log-mel spectrogram (float32, shape (36, target_frames))
-    - log-FDLP envelope features (float32, shape (36, target_frames))
+        - raw waveform (float32, shape (target_sr * 5,))
+        - log-mel spectrogram (float32, shape (nbands, target_frames))
+        - log-FDLP envelope features (float32, shape (nbands, target_frames))
     """
     y_orig, sr_orig = sf.read(wav_path, dtype="float32")
     if y_orig.ndim > 1:
@@ -555,7 +579,7 @@ def extract_all(
     else:
         y = y[:target_len]
 
-    # 1. Log-Mel Spectrogram -> shape (36, target_frames)
+    # 1. Log-Mel Spectrogram -> shape (nbands, target_frames)
     _, mel_spec, _ = melfcc_python(
         y,
         sr=target_sr,
@@ -563,15 +587,15 @@ def extract_all(
         hoptime=0.010,
         minfreq=0,
         maxfreq=target_sr // 2,
-        nbands=36,
+        nbands=nbands,
     )
     log_mel = np.log(np.maximum(mel_spec, 1e-10))
     log_mel = librosa.util.fix_length(log_mel, size=target_frames, axis=1)
 
-    # 2. FDLP Representation -> shape (36, target_frames)
+    # 2. FDLP Representation -> shape (nbands, target_frames)
     samples_pcm = (y[np.newaxis, :] * (2**15)).astype(np.float64)
     fdlp_raw = generate_env_feats(
-        samples_pcm, sr=target_sr, nochan=1, ar_solver=ar_solver
+        samples_pcm, sr=target_sr, nochan=1, ar_solver=ar_solver, nbands=nbands
     )
     log_fdlp = np.log(np.maximum(fdlp_raw, 1e-12))
     log_fdlp = librosa.util.fix_length(log_fdlp, size=target_frames, axis=1)
