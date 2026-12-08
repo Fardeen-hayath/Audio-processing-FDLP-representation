@@ -1,0 +1,52 @@
+# Python virtual environments & build/cache artifacts
+venv/
+.venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+
+# Jupyter & VS Code notebook checkpoints
+.ipynb_checkpoints/
+*.nbconvert.ipynb
+
+# Large audio datasets, cached feature arrays & model weights
+cache/
+data/
+datasets/
+raw_wavs/
+features/
+Output_file/
+*.npy
+*.npz
+*.wav
+*.flac
+*.mp3
+*.ogg
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+*.onnx
+*.log
+experiment_log*.csv
+experiment_log*.json
+results/
+checkpoints/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/settings.json
+# Old local experiment folders (datasets, caches, logs)
+Classification/
+
+
+experiments/*/data/
+experiments/*/cache/
+
