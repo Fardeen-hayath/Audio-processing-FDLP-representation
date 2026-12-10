@@ -1,16 +1,21 @@
-"""Prepare Log-Mel and FDLP caches with speaker-disjoint RAVDESS folds."""
+"""Prepare Log-Mel and FDLP caches with speaker-disjoint RAVDESS folds (clean & noisy)."""
 
 from __future__ import annotations
 
 import argparse
+import os
+import shutil
 import sys
+import time
 from pathlib import Path
 from typing import Sequence
 
 import librosa
 import numpy as np
 import soundfile as sf
+from joblib import Parallel, delayed
 from scipy.signal import resample_poly
+from tqdm import tqdm
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
@@ -24,6 +29,7 @@ DURATION_SECONDS = 3.5
 TARGET_LEN = int(SAMPLE_RATE * DURATION_SECONDS)
 N_BANDS = 36
 TARGET_FRAMES = 350
+DEFAULT_CACHE_DIR = Path(__file__).resolve().parent / "cache"
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -37,7 +43,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--cache-dir",
         type=Path,
-        default=Path(__file__).resolve().parent / "cache",
+        default=DEFAULT_CACHE_DIR,
         help="Directory for generated NumPy feature arrays.",
     )
     parser.add_argument(
@@ -52,12 +58,76 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Include song files; by default only modality 03 speech is used.",
     )
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=min(4, os.cpu_count() or 1),
+        help="Parallel feature extraction workers.",
+    )
+    parser.add_argument(
         "--ar-solver",
         choices=("normal_eq", "lstsq"),
         default="normal_eq",
         help="Autoregressive solver used by FDLP.",
     )
+    parser.add_argument(
+        "--noise-type",
+        choices=("clean", "white", "pink"),
+        default="clean",
+        help="Optional additive noise condition (default: clean).",
+    )
+    parser.add_argument(
+        "--snr-db",
+        type=float,
+        default=None,
+        help="Target SNR in dB when --noise-type is not 'clean' (e.g., 20, 10, 5, 0).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=42,
+        help="Base RNG seed for deterministic noise mixing.",
+    )
     return parser.parse_args(argv)
+
+
+def _copy_if_present(src: Path, dst: Path) -> None:
+    if src.is_file() and not dst.exists():
+        shutil.copy2(src, dst)
+
+
+def add_noise_at_snr(
+    audio: np.ndarray,
+    noise_type: str,
+    snr_db: float | None,
+    seed: int,
+) -> np.ndarray:
+    if noise_type == "clean":
+        return audio
+    if snr_db is None:
+        raise ValueError("--snr-db must be provided when --noise-type is not 'clean'")
+
+    rng = np.random.default_rng(seed)
+    n = len(audio)
+    if noise_type == "white":
+        noise = rng.standard_normal(n).astype(np.float32)
+    elif noise_type == "pink":
+        white = rng.standard_normal(n)
+        spec = np.fft.rfft(white)
+        freqs = np.fft.rfftfreq(n, d=1.0 / SAMPLE_RATE)
+        scale = np.ones_like(freqs)
+        scale[1:] = 1.0 / np.sqrt(freqs[1:])
+        noise = np.fft.irfft(spec * scale, n=n).astype(np.float32)
+    else:
+        raise ValueError(f"Unsupported noise_type: {noise_type!r}")
+
+    sig_power = float(np.mean(audio.astype(np.float64) ** 2))
+    noise_power = float(np.mean(noise.astype(np.float64) ** 2))
+    if sig_power <= 1e-12 or noise_power <= 1e-12:
+        return audio
+
+    target_noise_power = sig_power / (10.0 ** (snr_db / 10.0))
+    gain = np.sqrt(target_noise_power / noise_power)
+    return (audio + gain * noise).astype(np.float32)
 
 
 def load_and_fix_audio(wav_path: Path) -> np.ndarray:
@@ -107,10 +177,37 @@ def extract_pair(
     return log_mel.astype(np.float32), log_fdlp.astype(np.float32)
 
 
+def _process_file(
+    wav_path: Path,
+    ar_solver: ARSolver,
+    nbands: int,
+    noise_type: str,
+    snr_db: float | None,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray]:
+    audio = load_and_fix_audio(wav_path)
+    audio = add_noise_at_snr(audio, noise_type=noise_type, snr_db=snr_db, seed=seed)
+    return extract_pair(audio, ar_solver, nbands=nbands)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     args = parse_args(argv)
+    if args.nbands < 2:
+        raise ValueError("--nbands must be at least 2")
+    if args.workers < 1:
+        raise ValueError("--workers must be at least 1")
+    if args.noise_type != "clean" and args.snr_db is None:
+        raise ValueError("--snr-db is required when --noise-type is not 'clean'")
+
     audio_dir = args.audio_dir.expanduser().resolve()
     cache_dir = args.cache_dir.expanduser().resolve()
+    default_cache = DEFAULT_CACHE_DIR.expanduser().resolve()
+
+    cache_names = ("X_mel.npy", "X_fdlp.npy", "y.npy", "folds.npy")
+    if all((cache_dir / name).is_file() for name in cache_names):
+        print(f"All RAVDESS feature caches already exist under {cache_dir}; leaving them unchanged.")
+        return
+
     if not audio_dir.is_dir():
         raise FileNotFoundError(
             f"RAVDESS audio directory not found: {audio_dir}. Download and "
@@ -120,15 +217,14 @@ def main(argv: Sequence[str] | None = None) -> None:
     if not wav_files:
         raise FileNotFoundError(f"No .wav files found under {audio_dir}")
 
-    mel_features = []
-    fdlp_features = []
-    labels = []
-    folds = []
+    selected_paths: list[Path] = []
+    labels: list[int] = []
+    folds: list[int] = []
     skipped = 0
     ar_solver: ARSolver = args.ar_solver
     nbands = args.nbands
 
-    for index, wav_path in enumerate(wav_files, start=1):
+    for wav_path in wav_files:
         parts = wav_path.stem.split("-")
         if len(parts) != 7:
             skipped += 1
@@ -141,27 +237,55 @@ def main(argv: Sequence[str] | None = None) -> None:
         emotion = int(parts[2]) - 1
         actor_id = int(parts[6])
         fold_id = ((actor_id - 1) % 5) + 1
-        audio = load_and_fix_audio(wav_path)
-        mel, fdlp = extract_pair(audio, ar_solver, nbands=nbands)
-        mel_features.append(mel)
-        fdlp_features.append(fdlp)
+        selected_paths.append(wav_path)
         labels.append(emotion)
         folds.append(fold_id)
-
-        if index % 200 == 0:
-            print(f"Processed {index}/{len(wav_files)} files...")
 
     if not labels:
         raise ValueError(f"No eligible RAVDESS speech files found under {audio_dir}")
 
+    start = time.time()
     cache_dir.mkdir(parents=True, exist_ok=True)
-    np.save(cache_dir / "X_mel.npy", np.stack(mel_features).astype(np.float32))
-    np.save(cache_dir / "X_fdlp.npy", np.stack(fdlp_features).astype(np.float32))
-    np.save(cache_dir / "y.npy", np.asarray(labels, dtype=np.int64))
-    np.save(cache_dir / "folds.npy", np.asarray(folds, dtype=np.int64))
+
+    # Reuse labels/folds (and clean 36-band Mel) from default cache when building variant caches
+    if cache_dir != default_cache:
+        for base_name in ("y.npy", "folds.npy"):
+            _copy_if_present(default_cache / base_name, cache_dir / base_name)
+        if nbands == N_BANDS and args.noise_type == "clean":
+            _copy_if_present(default_cache / "X_mel.npy", cache_dir / "X_mel.npy")
+
+    desc = f"Extracting RAVDESS (nbands={nbands}, {args.noise_type}"
+    if args.snr_db is not None:
+        desc += f"@{args.snr_db}dB"
+    desc += ")"
+
+    results = Parallel(n_jobs=args.workers)(
+        delayed(_process_file)(
+            wav_path,
+            ar_solver=ar_solver,
+            nbands=nbands,
+            noise_type=args.noise_type,
+            snr_db=args.snr_db,
+            seed=args.seed + index,
+        )
+        for index, wav_path in enumerate(
+            tqdm(selected_paths, total=len(selected_paths), desc=desc),
+            start=1,
+        )
+    )
+
+    if not (cache_dir / "X_mel.npy").is_file():
+        np.save(cache_dir / "X_mel.npy", np.stack([item[0] for item in results]).astype(np.float32))
+    np.save(cache_dir / "X_fdlp.npy", np.stack([item[1] for item in results]).astype(np.float32))
+
+    if not (cache_dir / "y.npy").is_file():
+        np.save(cache_dir / "y.npy", np.asarray(labels, dtype=np.int64))
+    if not (cache_dir / "folds.npy").is_file():
+        np.save(cache_dir / "folds.npy", np.asarray(folds, dtype=np.int64))
+
     print(
         f"Saved {len(labels)} samples (nbands={nbands}) to {cache_dir} "
-        f"(skipped {skipped}; five actor-disjoint folds)."
+        f"(skipped {skipped}; five actor-disjoint folds) in {time.time() - start:.1f}s."
     )
 
 

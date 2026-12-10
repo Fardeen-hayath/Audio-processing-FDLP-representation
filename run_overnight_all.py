@@ -4,6 +4,7 @@ import sys
 import time
 import traceback
 from pathlib import Path
+import pandas as pd
 import torch
 
 from experiments.esc50.train_sweep import run_experiment as run_esc50
@@ -12,170 +13,237 @@ from experiments.ravdess.train_sweep import run_experiment as run_ravdess
 REPO_ROOT = Path(__file__).resolve().parent
 WIDE = (64, 128, 256, 512)
 
-# 5 band counts across coarse, baseline, and fine decompositions.
-# Adjust (e.g., trim or add 80) depending on how many variations you keep.
-BAND_SWEEP = [16, 24, 36, 48, 64]
+# ==============================================================================
+# COMPACT ~2-HOUR SWEEP CONFIGURATION (6 runs total: 3 RAVDESS + 3 ESC-50)
+# ==============================================================================
+RUN_RAVDESS = True
+RUN_ESC50 = True
+INCLUDE_MATCHED_NOISY_TRAIN = False
+
+NBANDS = 36
+NOISE_TYPES = ["white"]
+SNRS = [10]
 
 
-def _band_cache_dir(dataset_name: str, nbands: int) -> str:
-    return str(REPO_ROOT / "experiments" / dataset_name / f"cache_b{nbands}")
+def _resolve_clean_cache(dataset_name: str, nbands: int = NBANDS) -> str:
+    """Prefer cache_b{nbands} if present, otherwise fall back to default cache/."""
+    band_cache = REPO_ROOT / "experiments" / dataset_name / f"cache_b{nbands}"
+    if (band_cache / "X_fdlp.npy").exists() and (band_cache / "X_mel.npy").exists():
+        return str(band_cache)
+    return str(REPO_ROOT / "experiments" / dataset_name / "cache")
 
 
-def _fmt_tag(val: float) -> str:
-    return f"{val:.0e}".replace("+", "").replace("-0", "-")
+def _noisy_cache_dir(dataset_name: str, noise_type: str, snr_db: int | float, nbands: int = NBANDS) -> str:
+    snr_tag = f"{int(snr_db) if float(snr_db).is_integer() else snr_db}dB"
+    return str(REPO_ROOT / "experiments" / dataset_name / f"cache_b{nbands}_{noise_type}_{snr_tag}")
 
 
-# Rich hyperparameter variations for ESC-50.
-# Every entry here will be executed across EVERY band in BAND_SWEEP.
-ESC50_VARIATIONS = [
-    # --- Core FDLP variations (epochs, lr, wd, dropout, norm, label_smoothing, specaug) ---
-    dict(tag="fdlp_e60_lr1e-3_wd1e-4_do35_ls005_norm1", mode="fdlp", channels=WIDE,
-         epochs=60, lr=1e-3, weight_decay=1e-4, dropout=0.35, norm=True,
-         pooling="avg+max", label_smoothing=0.05, specaug=False),
-    dict(tag="fdlp_e60_lr1e-3_wd1e-4_do35_ls005_norm0", mode="fdlp", channels=WIDE,
-         epochs=60, lr=1e-3, weight_decay=1e-4, dropout=0.35, norm=False,
-         pooling="avg+max", label_smoothing=0.05, specaug=False),
-    dict(tag="fdlp_e80_lr1e-3_wd1e-4_do35_ls005_norm1", mode="fdlp", channels=WIDE,
-         epochs=80, lr=1e-3, weight_decay=1e-4, dropout=0.35, norm=True,
-         pooling="avg+max", label_smoothing=0.05, specaug=False),
-    dict(tag="fdlp_e80_lr1e-3_wd5e-4_do40_ls005_norm1", mode="fdlp", channels=WIDE,
-         epochs=80, lr=1e-3, weight_decay=5e-4, dropout=0.40, norm=True,
-         pooling="avg+max", label_smoothing=0.05, specaug=False),
-    dict(tag="fdlp_e80_lr1e-3_wd5e-4_do40_ls010_norm1", mode="fdlp", channels=WIDE,
-         epochs=80, lr=1e-3, weight_decay=5e-4, dropout=0.40, norm=True,
-         pooling="avg+max", label_smoothing=0.10, specaug=False),
-    dict(tag="fdlp_e80_lr5e-4_wd5e-4_do40_ls005_norm1", mode="fdlp", channels=WIDE,
-         epochs=80, lr=5e-4, weight_decay=5e-4, dropout=0.40, norm=True,
-         pooling="avg+max", label_smoothing=0.05, specaug=False),
-    dict(tag="fdlp_e80_lr2e-3_wd1e-4_do35_ls005_norm1", mode="fdlp", channels=WIDE,
-         epochs=80, lr=2e-3, weight_decay=1e-4, dropout=0.35, norm=True,
-         pooling="avg+max", label_smoothing=0.05, specaug=False),
-    dict(tag="fdlp_e100_lr1e-3_wd5e-4_do40_ls005_norm1", mode="fdlp", channels=WIDE,
-         epochs=100, lr=1e-3, weight_decay=5e-4, dropout=0.40, norm=True,
-         pooling="avg+max", label_smoothing=0.05, specaug=False),
-    dict(tag="fdlp_e80_lr1e-3_wd1e-4_do35_ls005_spec2_norm1", mode="fdlp", channels=WIDE,
-         epochs=80, lr=1e-3, weight_decay=1e-4, dropout=0.35, norm=True,
-         pooling="avg+max", label_smoothing=0.05, specaug=True, freq_mask_max=2),
-    dict(tag="fdlp_e80_lr1e-3_wd5e-4_do40_ls005_spec4_norm1", mode="fdlp", channels=WIDE,
-         epochs=80, lr=1e-3, weight_decay=5e-4, dropout=0.40, norm=True,
-         pooling="avg+max", label_smoothing=0.05, specaug=True, freq_mask_max=4),
+def _load_completed_names(noisy_csv_path: Path) -> set[str]:
+    if not noisy_csv_path.exists():
+        return set()
+    df = pd.read_csv(noisy_csv_path)
+    if "exp_name" not in df.columns:
+        return set()
+    return set(df["exp_name"].dropna().astype(str).tolist())
 
-    # --- Log-Mel variations ---
-    dict(tag="mel_e60_lr1e-3_wd1e-4_do35_ls005_norm1", mode="mel", channels=WIDE,
-         epochs=60, lr=1e-3, weight_decay=1e-4, dropout=0.35, norm=True,
-         pooling="avg+max", label_smoothing=0.05, specaug=False),
-    dict(tag="mel_e80_lr1e-3_wd5e-4_do40_ls005_norm1", mode="mel", channels=WIDE,
-         epochs=80, lr=1e-3, weight_decay=5e-4, dropout=0.40, norm=True,
-         pooling="avg+max", label_smoothing=0.05, specaug=False),
-    dict(tag="mel_e80_lr1e-3_wd5e-4_do45_ls005_norm1", mode="mel", channels=WIDE,
-         epochs=80, lr=1e-3, weight_decay=5e-4, dropout=0.45, norm=True,
-         pooling="avg+max", label_smoothing=0.05, specaug=False),
-    dict(tag="mel_e100_lr5e-4_wd5e-4_do45_ls005_norm1", mode="mel", channels=WIDE,
-         epochs=100, lr=5e-4, weight_decay=5e-4, dropout=0.45, norm=True,
-         pooling="avg+max", label_smoothing=0.05, specaug=False),
 
-    # --- Fusion variations (gated & concat) ---
-    dict(tag="fusion_gated_e60_lr1e-3_wd5e-4_do40_ls005_norm1", mode="fusion",
-         fusion_type="gated", channels=WIDE, epochs=60, lr=1e-3, weight_decay=5e-4,
-         dropout=0.40, norm=True, pooling="avg+max", label_smoothing=0.05, specaug=False),
-    dict(tag="fusion_concat_e60_lr1e-3_wd5e-4_do40_ls005_norm1", mode="fusion",
-         fusion_type="concat", channels=WIDE, epochs=60, lr=1e-3, weight_decay=5e-4,
-         dropout=0.40, norm=True, pooling="avg+max", label_smoothing=0.05, specaug=False),
-    dict(tag="fusion_gated_e80_lr5e-4_wd5e-4_do45_ls005_norm1", mode="fusion",
-         fusion_type="gated", channels=WIDE, epochs=80, lr=5e-4, weight_decay=5e-4,
-         dropout=0.45, norm=True, pooling="avg+max", label_smoothing=0.05, specaug=False),
+# ==============================================================================
+# 3 CORE MODELS PER DATASET (Log-Mel, FDLP, Gated Fusion @ 60 epochs)
+# ==============================================================================
+RAVDESS_BASELINES = [
+    dict(
+        tag="mel_e60_do42_avgmax_ls005",
+        mode="mel",
+        clean_baseline_exp="ravdess_mel_e80_do42_avgmax_ls005_ch64-128-256-512_do0.42_pool-avg+max_ls0.05_norm1",
+        channels=WIDE,
+        epochs=60,
+        lr=1e-3,
+        weight_decay=5e-4,
+        dropout=0.42,
+        norm=True,
+        pooling="avg+max",
+        label_smoothing=0.05,
+        specaug=False,
+    ),
+    dict(
+        tag="fdlp_e60_do35_avgmax_ls005",
+        mode="fdlp",
+        clean_baseline_exp="ravdess_fdlp_e80_do35_avgmax_ls005_ch64-128-256-512_do0.35_pool-avg+max_ls0.05_norm1",
+        channels=WIDE,
+        epochs=60,
+        lr=1e-3,
+        weight_decay=1e-4,
+        dropout=0.35,
+        norm=True,
+        pooling="avg+max",
+        label_smoothing=0.05,
+        specaug=False,
+    ),
+    dict(
+        tag="fusion_gated_e60_do40_avgmax_ls005",
+        mode="fusion",
+        fusion_type="gated",
+        clean_baseline_exp=None,
+        channels=WIDE,
+        epochs=60,
+        lr=1e-3,
+        weight_decay=5e-4,
+        dropout=0.40,
+        norm=True,
+        pooling="avg+max",
+        label_smoothing=0.05,
+        specaug=False,
+    ),
 ]
 
-# Rich hyperparameter variations for RAVDESS.
-# Every entry here will also be executed across EVERY band in BAND_SWEEP.
-RAVDESS_VARIATIONS = [
-    # --- FDLP variations ---
-    dict(tag="fdlp_e80_lr1e-3_wd1e-4_do35_ls005_norm1", mode="fdlp", channels=WIDE,
-         epochs=80, lr=1e-3, weight_decay=1e-4, dropout=0.35, norm=True,
-         pooling="avg+max", label_smoothing=0.05, specaug=False),
-    dict(tag="fdlp_e80_lr1e-3_wd1e-4_do35_ls000_norm1", mode="fdlp", channels=WIDE,
-         epochs=80, lr=1e-3, weight_decay=1e-4, dropout=0.35, norm=True,
-         pooling="avg+max", label_smoothing=0.0, specaug=False),
-    dict(tag="fdlp_e80_lr1e-3_wd5e-4_do42_ls005_norm1", mode="fdlp", channels=WIDE,
-         epochs=80, lr=1e-3, weight_decay=5e-4, dropout=0.42, norm=True,
-         pooling="avg+max", label_smoothing=0.05, specaug=False),
-    dict(tag="fdlp_e80_lr1e-3_wd1e-3_do45_ls010_norm1", mode="fdlp", channels=WIDE,
-         epochs=80, lr=1e-3, weight_decay=1e-3, dropout=0.45, norm=True,
-         pooling="avg+max", label_smoothing=0.10, specaug=False),
-    dict(tag="fdlp_e80_lr5e-4_wd5e-4_do42_ls005_norm1", mode="fdlp", channels=WIDE,
-         epochs=80, lr=5e-4, weight_decay=5e-4, dropout=0.42, norm=True,
-         pooling="avg+max", label_smoothing=0.05, specaug=False),
-    dict(tag="fdlp_e80_lr1e-3_wd5e-4_do42_ls005_norm0", mode="fdlp", channels=WIDE,
-         epochs=80, lr=1e-3, weight_decay=5e-4, dropout=0.42, norm=False,
-         pooling="avg+max", label_smoothing=0.05, specaug=False),
-    dict(tag="fdlp_e100_lr1e-3_wd5e-4_do42_ls005_norm1", mode="fdlp", channels=WIDE,
-         epochs=100, lr=1e-3, weight_decay=5e-4, dropout=0.42, norm=True,
-         pooling="avg+max", label_smoothing=0.05, specaug=False),
-    dict(tag="fdlp_e80_lr1e-3_wd5e-4_do42_ls005_spec2_norm1", mode="fdlp", channels=WIDE,
-         epochs=80, lr=1e-3, weight_decay=5e-4, dropout=0.42, norm=True,
-         pooling="avg+max", label_smoothing=0.05, specaug=True, freq_mask_max=2),
-
-    # --- Log-Mel variations ---
-    dict(tag="mel_e80_lr1e-3_wd5e-4_do45_ls005_norm1", mode="mel", channels=WIDE,
-         epochs=80, lr=1e-3, weight_decay=5e-4, dropout=0.45, norm=True,
-         pooling="avg+max", label_smoothing=0.05, specaug=False),
-    dict(tag="mel_e80_lr1e-3_wd5e-4_do42_ls010_norm1", mode="mel", channels=WIDE,
-         epochs=80, lr=1e-3, weight_decay=5e-4, dropout=0.42, norm=True,
-         pooling="avg+max", label_smoothing=0.10, specaug=False),
-    dict(tag="mel_e100_lr5e-4_wd5e-4_do45_ls005_norm1", mode="mel", channels=WIDE,
-         epochs=100, lr=5e-4, weight_decay=5e-4, dropout=0.45, norm=True,
-         pooling="avg+max", label_smoothing=0.05, specaug=False),
-
-    # --- Fusion variations ---
-    dict(tag="fusion_gated_e80_lr1e-3_wd5e-4_do42_ls005_norm1", mode="fusion",
-         fusion_type="gated", channels=WIDE, epochs=80, lr=1e-3, weight_decay=5e-4,
-         dropout=0.42, norm=True, pooling="avg+max", label_smoothing=0.05, specaug=False),
-    dict(tag="fusion_concat_e80_lr1e-3_wd5e-4_do42_ls005_norm1", mode="fusion",
-         fusion_type="concat", channels=WIDE, epochs=80, lr=1e-3, weight_decay=5e-4,
-         dropout=0.42, norm=True, pooling="avg+max", label_smoothing=0.05, specaug=False),
+ESC50_BASELINES = [
+    dict(
+        tag="mel_e60_do35_avgmax_ls005",
+        mode="mel",
+        clean_baseline_exp="esc50_b36_mel_e60_lr1e-3_wd1e-4_do35_ls005_norm1",
+        channels=WIDE,
+        epochs=60,
+        lr=1e-3,
+        weight_decay=1e-4,
+        dropout=0.35,
+        norm=True,
+        pooling="avg+max",
+        label_smoothing=0.05,
+        specaug=False,
+    ),
+    dict(
+        tag="fdlp_e60_do40_avgmax_ls005",
+        mode="fdlp",
+        clean_baseline_exp="esc50_b36_fdlp_e80_lr1e-3_wd5e-4_do40_ls005_norm1",
+        channels=WIDE,
+        epochs=60,
+        lr=1e-3,
+        weight_decay=5e-4,
+        dropout=0.40,
+        norm=True,
+        pooling="avg+max",
+        label_smoothing=0.05,
+        specaug=False,
+    ),
+    dict(
+        tag="fusion_gated_e60_do40_avgmax_ls005",
+        mode="fusion",
+        fusion_type="gated",
+        clean_baseline_exp=None,
+        channels=WIDE,
+        epochs=60,
+        lr=1e-3,
+        weight_decay=5e-4,
+        dropout=0.40,
+        norm=True,
+        pooling="avg+max",
+        label_smoothing=0.05,
+        specaug=False,
+    ),
 ]
 
 
-def expand_variations_across_bands(dataset_name: str, variations: list[dict], bands: list[int]) -> list[dict]:
-    """Runs every hyperparameter variation in `variations` on every `nbands` in `bands`."""
+def build_noisy_queue(
+    dataset_name: str,
+    baselines: list[dict],
+    noisy_log_csv: Path,
+    noise_types: list[str] = NOISE_TYPES,
+    snrs: list[int | float] = SNRS,
+    nbands: int = NBANDS,
+    include_matched: bool = INCLUDE_MATCHED_NOISY_TRAIN,
+) -> list[dict]:
+    completed = _load_completed_names(noisy_log_csv)
+    clean_cache = _resolve_clean_cache(dataset_name, nbands)
     queue = []
-    for nbands in bands:
-        cache_dir = _band_cache_dir(dataset_name, nbands)
-        for var in variations:
-            cfg = dict(var)
-            tag = cfg.pop("tag")
-            cfg["nbands"] = nbands
-            cfg["cache_dir"] = cache_dir
-            cfg["exp_name"] = f"{dataset_name}_b{nbands}_{tag}"
-            queue.append(cfg)
+
+    for noise_type in noise_types:
+        for snr in snrs:
+            noisy_cache = _noisy_cache_dir(dataset_name, noise_type, snr, nbands)
+            snr_tag = f"{int(snr) if float(snr).is_integer() else snr}dB"
+
+            for base in baselines:
+                cfg_mismatch = dict(base)
+                tag = cfg_mismatch.pop("tag")
+                exp_mismatch = f"{dataset_name}_b{nbands}_{tag}_mismatch_{noise_type}_{snr_tag}"
+                if exp_mismatch not in completed:
+                    cfg_mismatch.update(
+                        exp_name=exp_mismatch,
+                        condition="clean_train_noisy_test",
+                        noise_type=noise_type,
+                        snr_db=snr,
+                        nbands=nbands,
+                        cache_dir=clean_cache,
+                        test_cache_dir=noisy_cache,
+                    )
+                    queue.append(cfg_mismatch)
+
+                if include_matched:
+                    cfg_matched = dict(base)
+                    cfg_matched.pop("tag")
+                    exp_matched = f"{dataset_name}_b{nbands}_{tag}_matched_{noise_type}_{snr_tag}"
+                    if exp_matched not in completed:
+                        cfg_matched.update(
+                            exp_name=exp_matched,
+                            condition="noisy_train_test",
+                            noise_type=noise_type,
+                            snr_db=snr,
+                            nbands=nbands,
+                            cache_dir=noisy_cache,
+                            test_cache_dir=None,
+                        )
+                        queue.append(cfg_matched)
+
     return queue
 
 
-ESC50_QUEUE = expand_variations_across_bands("esc50", ESC50_VARIATIONS, BAND_SWEEP)
-RAVDESS_QUEUE = expand_variations_across_bands("ravdess", RAVDESS_VARIATIONS, BAND_SWEEP)
-
-
-def prepare_band_caches(dataset_name, prep_rel_path, bands=BAND_SWEEP):
+def prepare_noisy_caches(
+    dataset_name: str,
+    prep_rel_path: str,
+    noise_types: list[str] = NOISE_TYPES,
+    snrs: list[int | float] = SNRS,
+    nbands: int = NBANDS,
+):
     prep_script = REPO_ROOT / prep_rel_path
-    for nbands in bands:
-        cache_dir = Path(_band_cache_dir(dataset_name, nbands))
-        if (cache_dir / "X_fdlp.npy").exists() and (cache_dir / "X_mel.npy").exists():
-            print(f"[{dataset_name.upper()} nbands={nbands}] Cache already exists at {cache_dir}; skipping extraction.", flush=True)
-            continue
-
-        cmd = [
+    clean_cache = Path(_resolve_clean_cache(dataset_name, nbands))
+    if not ((clean_cache / "X_fdlp.npy").exists() and (clean_cache / "X_mel.npy").exists()):
+        cmd_clean = [
             sys.executable,
             str(prep_script),
             "--nbands",
             str(nbands),
             "--cache-dir",
-            str(cache_dir),
+            str(clean_cache),
         ]
-        print(f"[{dataset_name.upper()} nbands={nbands}] Extracting features -> {cache_dir}", flush=True)
-        subprocess.run(cmd, cwd=str(REPO_ROOT), check=True)
+        print(f"[{dataset_name.upper()} CLEAN] Extracting base cache -> {clean_cache}", flush=True)
+        subprocess.run(cmd_clean, cwd=str(REPO_ROOT), check=True)
+
+    for noise_type in noise_types:
+        for snr in snrs:
+            cache_dir = Path(_noisy_cache_dir(dataset_name, noise_type, snr, nbands))
+            if (cache_dir / "X_fdlp.npy").exists() and (cache_dir / "X_mel.npy").exists():
+                print(
+                    f"[{dataset_name.upper()} {noise_type}@{snr}dB] Cache already exists at {cache_dir}; skipping.",
+                    flush=True,
+                )
+                continue
+
+            cmd = [
+                sys.executable,
+                str(prep_script),
+                "--nbands",
+                str(nbands),
+                "--noise-type",
+                str(noise_type),
+                "--snr-db",
+                str(snr),
+                "--cache-dir",
+                str(cache_dir),
+            ]
+            print(f"[{dataset_name.upper()} {noise_type}@{snr}dB] Extracting features -> {cache_dir}", flush=True)
+            subprocess.run(cmd, cwd=str(REPO_ROOT), check=True)
 
 
-def execute_queue(label, runner, configs):
+def execute_queue(label: str, runner, configs: list[dict]):
     total = len(configs)
     for i, cfg in enumerate(configs, 1):
         t0 = time.time()
@@ -195,9 +263,39 @@ def execute_queue(label, runner, configs):
 
 if __name__ == "__main__":
     suite_start = time.time()
-    print(f"Queued runs: {len(ESC50_QUEUE)} ESC-50 + {len(RAVDESS_QUEUE)} RAVDESS = {len(ESC50_QUEUE) + len(RAVDESS_QUEUE)} total across bands {BAND_SWEEP}", flush=True)
-    prepare_band_caches("esc50", "experiments/esc50/prepare_features.py", BAND_SWEEP)
-    execute_queue("ESC-50", run_esc50, ESC50_QUEUE)
-    prepare_band_caches("ravdess", "experiments/ravdess/prepare_features.py", BAND_SWEEP)
-    execute_queue("RAVDESS", run_ravdess, RAVDESS_QUEUE)
-    print(f"\nAll {len(ESC50_QUEUE) + len(RAVDESS_QUEUE)} runs completed in {(time.time() - suite_start)/3600:.2f} hours.")
+
+    ravdess_queue = (
+        build_noisy_queue(
+            "ravdess",
+            RAVDESS_BASELINES,
+            REPO_ROOT / "experiments" / "ravdess" / "results" / "experiment_log_speech_noisy.csv",
+        )
+        if RUN_RAVDESS
+        else []
+    )
+    esc50_queue = (
+        build_noisy_queue(
+            "esc50",
+            ESC50_BASELINES,
+            REPO_ROOT / "experiments" / "esc50" / "results" / "experiment_log_noisy.csv",
+        )
+        if RUN_ESC50
+        else []
+    )
+
+    print(
+        f"Queued noisy runs: {len(ravdess_queue)} RAVDESS + {len(esc50_queue)} ESC-50 "
+        f"(total: {len(ravdess_queue) + len(esc50_queue)})",
+        flush=True,
+    )
+
+    if ravdess_queue:
+        prepare_noisy_caches("ravdess", "experiments/ravdess/prepare_features.py")
+        execute_queue("RAVDESS Noisy", run_ravdess, ravdess_queue)
+
+    if esc50_queue:
+        prepare_noisy_caches("esc50", "experiments/esc50/prepare_features.py")
+        execute_queue("ESC-50 Noisy", run_esc50, esc50_queue)
+
+    total_runs = len(ravdess_queue) + len(esc50_queue)
+    print(f"\nAll {total_runs} runs completed in {(time.time() - suite_start)/3600:.2f} hours.")

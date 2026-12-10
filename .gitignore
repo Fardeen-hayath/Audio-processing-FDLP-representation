@@ -50,3 +50,4 @@ Classification/
 experiments/*/data/
 experiments/*/cache/
 
+`n.venv/`nexperiments/*/cache*/`n

@@ -3,14 +3,14 @@
 This repository contains two related projects:
 
 1. **Standalone FDLP feature extractor ([`fdlp/`](fdlp/)):** A reusable Python implementation of Frequency Domain Linear Prediction (FDLP) for extracting sub-band temporal envelope representations from audio.
-2. **Audio classification benchmarks ([`experiments/`](experiments/)):** Controlled Log-Mel versus FDLP CNN classification sweeps on the ESC-50 environmental sound dataset and the RAVDESS emotional speech dataset.
+2. **Audio classification & noise-robustness benchmarks ([`experiments/`](experiments/)):** Controlled Log-Mel, FDLP, and dual-branch Log-Mel + FDLP Fusion sweeps on the ESC-50 environmental sound dataset and the RAVDESS emotional speech dataset across clean and additive-noise conditions.
 
 ## How FDLP works
 
 Whereas conventional Time Domain Linear Prediction (TDLP) fits an all-pole autoregressive (AR) model to time-domain samples to approximate a signal's **power spectrum**, FDLP exploits time–frequency duality by applying linear prediction in the spectral domain:
 
 1. **Full-segment DCT:** Computes the Discrete Cosine Transform (DCT) over a long analysis window rather than short STFT frames.
-2. **Mel-weighted sub-band decomposition:** Splits the DCT coefficients into 36 Mel-spaced frequency sub-bands.
+2. **Mel-weighted sub-band decomposition:** Splits the DCT coefficients into Mel-spaced frequency sub-bands (`nbands=36` by default, configurable via CLI/API).
 3. **Temporal envelope estimation:** Fits an AR all-pole model within each sub-band (via regularized normal equations or least squares) to estimate the smooth **Hilbert envelope** (amplitude modulation contour) over time.
 4. **Gain normalization & integration:** Normalizes sub-band envelope gain to suppress convolutive channel/reverberation effects and integrates energy into short-time frames.
 
@@ -21,15 +21,17 @@ fdlp/                       Importable FDLP package (__init__.py, fdlp.py)
 demos/                      Short-segment and full-clip FDLP notebooks
 experiments/
   esc50/
-    prepare_features.py     Build raw, Log-Mel, and FDLP caches
-    train_sweep.py          Run ESC-50 CNN sweeps
+    prepare_features.py     Build clean/noisy raw, Log-Mel, and FDLP caches
+    train_sweep.py          Run ESC-50 CNN/BiGRU/Fusion sweeps (clean & noisy)
     benchmark.ipynb         Detailed ESC-50 representation benchmark
   ravdess/
-    prepare_features.py     Build Log-Mel and FDLP caches
-    train_sweep.py          Run RAVDESS CNN sweeps
+    prepare_features.py     Build clean/noisy Log-Mel and FDLP caches
+    train_sweep.py          Run RAVDESS CNN/BiGRU/Fusion sweeps (clean & noisy)
   summarise_benchmarks.py   Compare best logged Log-Mel and FDLP runs
 tests/
   test_smoke.py             CPU-only package/import smoke tests
+run_overnight_all.py        Resumable orchestrator for noisy robustness sweeps
+smoke_test_noisy.py         End-to-end smoke test for noise mixing & noisy logging
 ```
 
 ## Setup
@@ -46,7 +48,7 @@ Install Jupyter (`python -m pip install jupyter`) if you want to run the demo no
 
 ## FDLP API quickstart
 
-`generate_env_feats` takes channel-first audio samples scaled to the customary 16-bit PCM range and returns sub-band envelope energies with shape `(36, frames)`. Use `ar_solver="normal_eq"` (default, matching the classification experiments) or `ar_solver="lstsq"` (matching the interactive notebooks):
+`generate_env_feats` takes channel-first audio samples scaled to the customary 16-bit PCM range and returns sub-band envelope energies with shape `(nbands, frames)` (`(36, frames)` by default). Use `ar_solver="normal_eq"` (default, matching the classification experiments) or `ar_solver="lstsq"` (matching the interactive notebooks):
 
 ```python
 import numpy as np
@@ -59,11 +61,12 @@ features = generate_env_feats(
     (waveform[np.newaxis, :] * (2**15)).astype(np.float64),
     sr=sample_rate,
     ar_solver="normal_eq",
+    nbands=36,
 )
 log_features = np.log(np.maximum(features, 1e-12))
 ```
 
-For a five-second file, `extract_all(path)` loads and resamples the audio and returns the waveform, Log-Mel representation, and log-FDLP representation, with feature matrices of shape `(36, 500)` by default.
+For a five-second file, `extract_all(path, nbands=36)` loads and resamples the audio and returns the waveform, Log-Mel representation, and log-FDLP representation, with feature matrices of shape `(36, 500)` by default.
 
 ## FDLP demos
 
@@ -76,7 +79,7 @@ Both notebooks use `ar_solver="lstsq"` to preserve the original notebook feature
 
 ## Dataset setup and feature preparation
 
-Dataset audio, caches, and experiment outputs are not redistributed here. Place local downloads in the ignored `data/` directories below.
+Dataset audio, caches, and experiment outputs are not redistributed here. Place local downloads in the ignored `data/` directories below. Both feature-preparation scripts support parallel extraction (`--workers`), configurable sub-band counts (`--nbands`), deterministic additive noise mixing (`--noise-type {clean,white,pink}` with `--snr-db` and `--seed`), and cross-cache reuse of shared arrays.
 
 ### ESC-50
 
@@ -88,13 +91,17 @@ experiments/esc50/data/ESC-50-master/
   meta/esc50.csv
 ```
 
-Generate the feature caches:
+Generate clean or noisy feature caches:
 
 ```powershell
+# Clean 36-band cache (default: experiments/esc50/cache/)
 python experiments/esc50/prepare_features.py
+
+# Noisy cache at 10 dB white noise
+python experiments/esc50/prepare_features.py --nbands 36 --noise-type white --snr-db 10 --cache-dir experiments/esc50/cache_b36_white_10dB
 ```
 
-You can override the dataset and cache locations with `--dataset-dir` and `--cache-dir`. The script saves raw waveforms, Log-Mel features, FDLP features, labels, official folds, and the ESC-10 mask under `experiments/esc50/cache/`.
+You can override the dataset and cache locations with `--dataset-dir` and `--cache-dir`. The script saves raw waveforms, Log-Mel features, FDLP features, labels, official folds, and the ESC-10 mask.
 
 ### RAVDESS
 
@@ -104,27 +111,39 @@ Download the RAVDESS speech audio and extract the `.wav` files into:
 experiments/ravdess/data/raw_wavs/
 ```
 
-The default configuration keeps speech modality `03`, maps the eight emotion labels, and assigns actors to five speaker-disjoint folds. Generate the feature caches with:
+The default configuration keeps speech modality `03`, maps the eight emotion labels, standardizes clips to 3.5 seconds (`350` frames), and assigns actors to five speaker-disjoint folds. Generate clean or noisy feature caches with:
 
 ```powershell
+# Clean 36-band cache (default: experiments/ravdess/cache/)
 python experiments/ravdess/prepare_features.py
+
+# Noisy cache at 10 dB white noise
+python experiments/ravdess/prepare_features.py --nbands 36 --noise-type white --snr-db 10 --cache-dir experiments/ravdess/cache_b36_white_10dB
 ```
 
-Use `--audio-dir` and `--cache-dir` to override the paths, or add `--include-non-speech` to include song clips. Caches are written to `experiments/ravdess/cache/`.
+Use `--audio-dir` and `--cache-dir` to override the paths, or add `--include-non-speech` to include song clips.
 
-## Training and results
+## Training, noise-robustness sweeps, and results
 
-Both training sweeps preserve the existing CNN architectures, sweep configurations, optimizer settings, and 5-fold cross-validation splits. They require a CUDA-enabled PyTorch install and write logs under each experiment's ignored `results/` directory:
+Both `train_sweep.py` modules support:
+
+- **Architectures & fusion modes:** Single-stream 2D CNN (`arch="cnn2d"`), Bidirectional GRU with attention (`arch="bigru"`), and dual-branch Log-Mel + FDLP Fusion (`mode="fusion"`, supporting `fusion_type="gated"` and `"concat"`).
+- **Clean & noisy evaluation regimes:** Standard 5-fold cross-validation (`condition="clean"`), mismatched evaluation (`condition="clean_train_noisy_test"`, passing clean features via `cache_dir` and noisy validation folds via `test_cache_dir`), and multi-condition training (`condition="noisy_train_test"`).
+- **Separate clean and noisy logs:** Clean runs write to `experiment_log.csv` (ESC-50) and `experiment_log_speech.csv` (RAVDESS). Noisy runs automatically route to `experiment_log_noisy.csv` and `experiment_log_speech_noisy.csv` alongside `acc_delta_vs_clean` (accuracy change relative to the linked clean baseline).
+
+Run the sweeps or the resumable noisy robustness orchestrator from the repository root:
 
 ```powershell
+# Clean parameter sweeps
 python experiments/esc50/train_sweep.py
 python experiments/ravdess/train_sweep.py
 python experiments/summarise_benchmarks.py
+
+# Resumable noisy robustness sweep (10 dB white noise across Log-Mel, FDLP, and Gated Fusion)
+python run_overnight_all.py
 ```
 
-The RAVDESS sweep requires its `y.npy` and `folds.npy` cache files and raises a clear error pointing to `experiments/ravdess/prepare_features.py` if they are missing.
-
-Best benchmark results across the 5 cross-validation folds (mean accuracy ± standard deviation):
+Best clean benchmark results across the 5 cross-validation folds (mean accuracy ± standard deviation):
 
 | Dataset | Log-Mel | FDLP | Difference (Mel − FDLP) |
 | :--- | :---: | :---: | :---: |
@@ -133,10 +152,11 @@ Best benchmark results across the 5 cross-validation folds (mean accuracy ± sta
 
 ## Tests
 
-The smoke test uses synthetic audio and runs on CPU:
+Run the CPU package smoke test and the end-to-end noisy pipeline smoke test:
 
 ```powershell
 pytest
+python smoke_test_noisy.py
 ```
 
 ## Attribution and licenses
