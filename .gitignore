@@ -51,3 +51,4 @@ experiments/*/data/
 experiments/*/cache/
 
 `n.venv/`nexperiments/*/cache*/`n
+experiments/report_figures/*.png
