@@ -12,44 +12,45 @@ from experiments.ravdess.train_sweep import run_experiment as run_ravdess
 
 REPO_ROOT = Path(__file__).resolve().parent
 WIDE = (64, 128, 256, 512)
-
-# ==============================================================================
-# COMPACT ~2-HOUR SWEEP CONFIGURATION (6 runs total: 3 RAVDESS + 3 ESC-50)
-# ==============================================================================
-RUN_RAVDESS = True
-RUN_ESC50 = True
-INCLUDE_MATCHED_NOISY_TRAIN = False
-
 NBANDS = 36
-NOISE_TYPES = ["white"]
-SNRS = [10]
+
+# ==============================================================================
+# DEGRADATION SCENARIOS TO TEST (~1.5–2 HOURS TOTAL)
+# ==============================================================================
+# Format: (scenario_tag, noise_type, snr_db, reverb_rt60, channel, noise_comp, modes_filter)
+SCENARIOS = [
+    # 1. Finish any unlogged ESC-50 10 dB white-noise runs (skipped if already in CSV)
+    ("white_10dB", "white", 10, None, "clean", "none", None),
+    # 2. Reverberation (RT60 = 0.6s): tests FDLP gain normalization (G = 1) vs. Log-Mel
+    ("reverb_rt60_0.6s", "clean", None, 0.6, "clean", "none", None),
+    # 3. Additive 10 dB white noise + sub-band envelope noise-floor compensation (Prop. vs V4)
+    ("white_10dB_comp", "white", 10, None, "clean", "floor_sub", ("fdlp",)),
+]
 
 
 def _resolve_clean_cache(dataset_name: str, nbands: int = NBANDS) -> str:
-    """Prefer cache_b{nbands} if present, otherwise fall back to default cache/."""
     band_cache = REPO_ROOT / "experiments" / dataset_name / f"cache_b{nbands}"
     if (band_cache / "X_fdlp.npy").exists() and (band_cache / "X_mel.npy").exists():
         return str(band_cache)
     return str(REPO_ROOT / "experiments" / dataset_name / "cache")
 
 
-def _noisy_cache_dir(dataset_name: str, noise_type: str, snr_db: int | float, nbands: int = NBANDS) -> str:
-    snr_tag = f"{int(snr_db) if float(snr_db).is_integer() else snr_db}dB"
-    return str(REPO_ROOT / "experiments" / dataset_name / f"cache_b{nbands}_{noise_type}_{snr_tag}")
+def _scenario_cache_dir(dataset_name: str, scenario_tag: str, nbands: int = NBANDS) -> str:
+    return str(REPO_ROOT / "experiments" / dataset_name / f"cache_b{nbands}_{scenario_tag}")
 
 
 def _load_completed_names(noisy_csv_path: Path) -> set[str]:
-    if not noisy_csv_path.exists():
+    if not noisy_csv_path.exists() or noisy_csv_path.stat().st_size == 0:
         return set()
-    df = pd.read_csv(noisy_csv_path)
+    try:
+        df = pd.read_csv(noisy_csv_path)
+    except pd.errors.EmptyDataError:
+        return set()
     if "exp_name" not in df.columns:
         return set()
     return set(df["exp_name"].dropna().astype(str).tolist())
 
 
-# ==============================================================================
-# 3 CORE MODELS PER DATASET (Log-Mel, FDLP, Gated Fusion @ 60 epochs)
-# ==============================================================================
 RAVDESS_BASELINES = [
     dict(
         tag="mel_e60_do42_avgmax_ls005",
@@ -143,104 +144,82 @@ ESC50_BASELINES = [
 ]
 
 
-def build_noisy_queue(
-    dataset_name: str,
-    baselines: list[dict],
-    noisy_log_csv: Path,
-    noise_types: list[str] = NOISE_TYPES,
-    snrs: list[int | float] = SNRS,
-    nbands: int = NBANDS,
-    include_matched: bool = INCLUDE_MATCHED_NOISY_TRAIN,
-) -> list[dict]:
-    completed = _load_completed_names(noisy_log_csv)
-    clean_cache = _resolve_clean_cache(dataset_name, nbands)
+def build_queue(dataset_name: str, baselines: list[dict], log_csv: Path) -> list[dict]:
+    completed = _load_completed_names(log_csv)
+    clean_cache = _resolve_clean_cache(dataset_name, NBANDS)
     queue = []
 
-    for noise_type in noise_types:
-        for snr in snrs:
-            noisy_cache = _noisy_cache_dir(dataset_name, noise_type, snr, nbands)
-            snr_tag = f"{int(snr) if float(snr).is_integer() else snr}dB"
+    for scenario_tag, noise_type, snr_db, reverb_rt60, channel, noise_comp, modes_filter in SCENARIOS:
+        test_cache = _scenario_cache_dir(dataset_name, scenario_tag, NBANDS)
+        logged_noise_type = (
+            f"reverb_rt60_{reverb_rt60}s"
+            if reverb_rt60
+            else (f"{noise_type}_{noise_comp}" if noise_comp != "none" else noise_type)
+        )
 
-            for base in baselines:
-                cfg_mismatch = dict(base)
-                tag = cfg_mismatch.pop("tag")
-                exp_mismatch = f"{dataset_name}_b{nbands}_{tag}_mismatch_{noise_type}_{snr_tag}"
-                if exp_mismatch not in completed:
-                    cfg_mismatch.update(
-                        exp_name=exp_mismatch,
-                        condition="clean_train_noisy_test",
-                        noise_type=noise_type,
-                        snr_db=snr,
-                        nbands=nbands,
-                        cache_dir=clean_cache,
-                        test_cache_dir=noisy_cache,
-                    )
-                    queue.append(cfg_mismatch)
+        for base in baselines:
+            if modes_filter is not None and base["mode"] not in modes_filter:
+                continue
+            cfg = dict(base)
+            tag = cfg.pop("tag")
+            exp_name = f"{dataset_name}_b{NBANDS}_{tag}_mismatch_{scenario_tag}"
+            if exp_name in completed:
+                continue
 
-                if include_matched:
-                    cfg_matched = dict(base)
-                    cfg_matched.pop("tag")
-                    exp_matched = f"{dataset_name}_b{nbands}_{tag}_matched_{noise_type}_{snr_tag}"
-                    if exp_matched not in completed:
-                        cfg_matched.update(
-                            exp_name=exp_matched,
-                            condition="noisy_train_test",
-                            noise_type=noise_type,
-                            snr_db=snr,
-                            nbands=nbands,
-                            cache_dir=noisy_cache,
-                            test_cache_dir=None,
-                        )
-                        queue.append(cfg_matched)
+            # For noise-compensated FDLP, use per-band test normalization to eliminate DC floor shift
+            if noise_comp != "none":
+                cfg["norm"] = "per_band"
 
+            cfg.update(
+                exp_name=exp_name,
+                condition="clean_train_noisy_test",
+                noise_type=logged_noise_type,
+                snr_db=snr_db,
+                nbands=NBANDS,
+                cache_dir=clean_cache,
+                test_cache_dir=test_cache,
+            )
+            queue.append(cfg)
     return queue
 
 
-def prepare_noisy_caches(
-    dataset_name: str,
-    prep_rel_path: str,
-    noise_types: list[str] = NOISE_TYPES,
-    snrs: list[int | float] = SNRS,
-    nbands: int = NBANDS,
-):
+def prepare_scenario_caches(dataset_name: str, prep_rel_path: str):
     prep_script = REPO_ROOT / prep_rel_path
-    clean_cache = Path(_resolve_clean_cache(dataset_name, nbands))
+    clean_cache = Path(_resolve_clean_cache(dataset_name, NBANDS))
     if not ((clean_cache / "X_fdlp.npy").exists() and (clean_cache / "X_mel.npy").exists()):
-        cmd_clean = [
+        subprocess.run(
+            [sys.executable, str(prep_script), "--nbands", str(NBANDS), "--cache-dir", str(clean_cache)],
+            cwd=str(REPO_ROOT),
+            check=True,
+        )
+
+    for scenario_tag, noise_type, snr_db, reverb_rt60, channel, noise_comp, _ in SCENARIOS:
+        cache_dir = Path(_scenario_cache_dir(dataset_name, scenario_tag, NBANDS))
+        if (cache_dir / "X_fdlp.npy").exists() and (cache_dir / "X_mel.npy").exists():
+            print(f"[{dataset_name.upper()} {scenario_tag}] Cache exists at {cache_dir}; skipping.", flush=True)
+            continue
+
+        cmd = [
             sys.executable,
             str(prep_script),
             "--nbands",
-            str(nbands),
+            str(NBANDS),
+            "--noise-type",
+            str(noise_type),
+            "--channel",
+            str(channel),
+            "--noise-comp",
+            str(noise_comp),
             "--cache-dir",
-            str(clean_cache),
+            str(cache_dir),
         ]
-        print(f"[{dataset_name.upper()} CLEAN] Extracting base cache -> {clean_cache}", flush=True)
-        subprocess.run(cmd_clean, cwd=str(REPO_ROOT), check=True)
+        if snr_db is not None:
+            cmd.extend(["--snr-db", str(snr_db)])
+        if reverb_rt60 is not None:
+            cmd.extend(["--reverb-rt60", str(reverb_rt60)])
 
-    for noise_type in noise_types:
-        for snr in snrs:
-            cache_dir = Path(_noisy_cache_dir(dataset_name, noise_type, snr, nbands))
-            if (cache_dir / "X_fdlp.npy").exists() and (cache_dir / "X_mel.npy").exists():
-                print(
-                    f"[{dataset_name.upper()} {noise_type}@{snr}dB] Cache already exists at {cache_dir}; skipping.",
-                    flush=True,
-                )
-                continue
-
-            cmd = [
-                sys.executable,
-                str(prep_script),
-                "--nbands",
-                str(nbands),
-                "--noise-type",
-                str(noise_type),
-                "--snr-db",
-                str(snr),
-                "--cache-dir",
-                str(cache_dir),
-            ]
-            print(f"[{dataset_name.upper()} {noise_type}@{snr}dB] Extracting features -> {cache_dir}", flush=True)
-            subprocess.run(cmd, cwd=str(REPO_ROOT), check=True)
+        print(f"[{dataset_name.upper()} {scenario_tag}] Extracting features -> {cache_dir}", flush=True)
+        subprocess.run(cmd, cwd=str(REPO_ROOT), check=True)
 
 
 def execute_queue(label: str, runner, configs: list[dict]):
@@ -263,39 +242,30 @@ def execute_queue(label: str, runner, configs: list[dict]):
 
 if __name__ == "__main__":
     suite_start = time.time()
-
-    ravdess_queue = (
-        build_noisy_queue(
-            "ravdess",
-            RAVDESS_BASELINES,
-            REPO_ROOT / "experiments" / "ravdess" / "results" / "experiment_log_speech_noisy.csv",
-        )
-        if RUN_RAVDESS
-        else []
+    ravdess_queue = build_queue(
+        "ravdess",
+        RAVDESS_BASELINES,
+        REPO_ROOT / "experiments" / "ravdess" / "results" / "experiment_log_speech_noisy.csv",
     )
-    esc50_queue = (
-        build_noisy_queue(
-            "esc50",
-            ESC50_BASELINES,
-            REPO_ROOT / "experiments" / "esc50" / "results" / "experiment_log_noisy.csv",
-        )
-        if RUN_ESC50
-        else []
+    esc50_queue = build_queue(
+        "esc50",
+        ESC50_BASELINES,
+        REPO_ROOT / "experiments" / "esc50" / "results" / "experiment_log_noisy.csv",
     )
 
     print(
-        f"Queued noisy runs: {len(ravdess_queue)} RAVDESS + {len(esc50_queue)} ESC-50 "
+        f"Queued runs: {len(ravdess_queue)} RAVDESS + {len(esc50_queue)} ESC-50 "
         f"(total: {len(ravdess_queue) + len(esc50_queue)})",
         flush=True,
     )
 
     if ravdess_queue:
-        prepare_noisy_caches("ravdess", "experiments/ravdess/prepare_features.py")
-        execute_queue("RAVDESS Noisy", run_ravdess, ravdess_queue)
+        prepare_scenario_caches("ravdess", "experiments/ravdess/prepare_features.py")
+        execute_queue("RAVDESS", run_ravdess, ravdess_queue)
 
     if esc50_queue:
-        prepare_noisy_caches("esc50", "experiments/esc50/prepare_features.py")
-        execute_queue("ESC-50 Noisy", run_esc50, esc50_queue)
+        prepare_scenario_caches("esc50", "experiments/esc50/prepare_features.py")
+        execute_queue("ESC-50", run_esc50, esc50_queue)
 
     total_runs = len(ravdess_queue) + len(esc50_queue)
     print(f"\nAll {total_runs} runs completed in {(time.time() - suite_start)/3600:.2f} hours.")

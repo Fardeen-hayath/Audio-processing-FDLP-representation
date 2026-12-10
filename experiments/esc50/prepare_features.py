@@ -1,4 +1,4 @@
-"""Prepare raw, Log-Mel, and FDLP caches for the ESC-50 benchmark (clean & noisy)."""
+"""Prepare raw, Log-Mel, and FDLP caches for the ESC-50 benchmark (clean, noisy, reverb, channel)."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 import soundfile as sf
 from joblib import Parallel, delayed
-from scipy.signal import resample_poly
+from scipy.signal import butter, fftconvolve, resample_poly, sosfilt
 from tqdm import tqdm
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -75,10 +75,28 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Target SNR in dB when --noise-type is not 'clean' (e.g., 20, 10, 5, 0).",
     )
     parser.add_argument(
+        "--reverb-rt60",
+        type=float,
+        default=None,
+        help="Optional synthetic Room Impulse Response RT60 in seconds (e.g., 0.3, 0.6).",
+    )
+    parser.add_argument(
+        "--channel",
+        choices=("clean", "telephone"),
+        default="clean",
+        help="Optional channel filter ('telephone' applies 300-3400 Hz bandpass).",
+    )
+    parser.add_argument(
+        "--noise-comp",
+        choices=("none", "floor_sub"),
+        default="none",
+        help="Optional sub-band FDLP envelope noise-floor compensation before log compression.",
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         default=42,
-        help="Base RNG seed for deterministic noise mixing.",
+        help="Base RNG seed for deterministic noise/RIR generation.",
     )
     return parser.parse_args(argv)
 
@@ -86,6 +104,33 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def _copy_if_present(src: Path, dst: Path) -> None:
     if src.is_file() and not dst.exists():
         shutil.copy2(src, dst)
+
+
+def apply_reverb_rir(audio: np.ndarray, rt60: float | None, seed: int) -> np.ndarray:
+    if rt60 is None or rt60 <= 0.0:
+        return audio
+    rng = np.random.default_rng(seed + 100_000)
+    rir_len = max(16, int(SAMPLE_RATE * rt60))
+    t = np.arange(rir_len, dtype=np.float64) / SAMPLE_RATE
+    decay = np.exp(-6.907755278982137 * t / rt60)
+    rir = rng.standard_normal(rir_len) * decay
+    rir[0] = 1.0
+    rir /= np.sqrt(np.sum(rir**2)) + 1e-12
+    rev = fftconvolve(audio.astype(np.float64), rir, mode="full")[: len(audio)]
+    dry_rms = float(np.sqrt(np.mean(audio.astype(np.float64) ** 2)))
+    rev_rms = float(np.sqrt(np.mean(rev**2)))
+    if dry_rms > 1e-12 and rev_rms > 1e-12:
+        rev *= dry_rms / rev_rms
+    return rev.astype(np.float32)
+
+
+def apply_channel_filter(audio: np.ndarray, channel: str) -> np.ndarray:
+    if channel == "clean":
+        return audio
+    if channel == "telephone":
+        sos = butter(4, [300.0, 3400.0], btype="bandpass", fs=SAMPLE_RATE, output="sos")
+        return sosfilt(sos, audio.astype(np.float64)).astype(np.float32)
+    raise ValueError(f"Unsupported channel: {channel!r}")
 
 
 def add_noise_at_snr(audio: np.ndarray, noise_type: str, snr_db: float | None, seed: int) -> np.ndarray:
@@ -117,12 +162,30 @@ def add_noise_at_snr(audio: np.ndarray, noise_type: str, snr_db: float | None, s
     return (audio + gain * noise).astype(np.float32)
 
 
-def _extract_noisy_item(
+def compensate_fdlp_envelope(
+    fdlp_features: np.ndarray,
+    mode: str = "none",
+    alpha: float = 0.90,
+    beta: float = 0.05,
+    floor_percentile: float = 15.0,
+) -> np.ndarray:
+    if mode == "none":
+        return fdlp_features
+    if mode == "floor_sub":
+        noise_floor = np.percentile(fdlp_features, floor_percentile, axis=1, keepdims=True)
+        return np.maximum(fdlp_features - alpha * noise_floor, beta * noise_floor)
+    raise ValueError(f"Unsupported noise_comp mode: {mode!r}")
+
+
+def _extract_degraded_item(
     wav_path: Path,
     ar_solver: ARSolver,
     nbands: int,
     noise_type: str,
     snr_db: float | None,
+    reverb_rt60: float | None,
+    channel: str,
+    noise_comp: str,
     seed: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     audio, original_sr = sf.read(wav_path, dtype="float32")
@@ -140,17 +203,21 @@ def _extract_noisy_item(
     else:
         resampled = resampled[:TARGET_LEN]
 
-    noisy = add_noise_at_snr(resampled.astype(np.float32), noise_type=noise_type, snr_db=snr_db, seed=seed)
+    degraded = resampled.astype(np.float32)
+    degraded = apply_reverb_rir(degraded, rt60=reverb_rt60, seed=seed)
+    degraded = apply_channel_filter(degraded, channel=channel)
+    degraded = add_noise_at_snr(degraded, noise_type=noise_type, snr_db=snr_db, seed=seed)
 
     _, mel_spectrum, _ = melfcc_python(
-        noisy, sr=SAMPLE_RATE, wintime=0.025, hoptime=0.010, minfreq=0, maxfreq=SAMPLE_RATE // 2, nbands=nbands
+        degraded, sr=SAMPLE_RATE, wintime=0.025, hoptime=0.010, minfreq=0, maxfreq=SAMPLE_RATE // 2, nbands=nbands
     )
     log_mel = librosa.util.fix_length(np.log(np.maximum(mel_spectrum, 1e-10)), size=TARGET_FRAMES, axis=1)
 
-    pcm_samples = (noisy[np.newaxis, :] * (2**15)).astype(np.float64)
+    pcm_samples = (degraded[np.newaxis, :] * (2**15)).astype(np.float64)
     fdlp_feats = generate_env_feats(pcm_samples, sr=SAMPLE_RATE, nochan=1, ar_solver=ar_solver, nbands=nbands)
+    fdlp_feats = compensate_fdlp_envelope(fdlp_feats, mode=noise_comp)
     log_fdlp = librosa.util.fix_length(np.log(np.maximum(fdlp_feats, 1e-12)), size=TARGET_FRAMES, axis=1)
-    return noisy, log_mel.astype(np.float32), log_fdlp.astype(np.float32)
+    return degraded, log_mel.astype(np.float32), log_fdlp.astype(np.float32)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -167,6 +234,12 @@ def main(argv: Sequence[str] | None = None) -> None:
     default_cache = DEFAULT_CACHE_DIR.expanduser().resolve()
     nbands = args.nbands
     ar_solver: ARSolver = args.ar_solver
+    is_clean_condition = (
+        args.noise_type == "clean"
+        and (args.reverb_rt60 is None or args.reverb_rt60 <= 0.0)
+        and args.channel == "clean"
+        and args.noise_comp == "none"
+    )
 
     cache_names = ("X_mel.npy", "X_fdlp.npy", "y.npy", "folds.npy", "esc10.npy")
     if all((cache_dir / name).is_file() for name in cache_names):
@@ -196,7 +269,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     if cache_dir != default_cache:
         for base_name in ("y.npy", "folds.npy", "esc10.npy"):
             _copy_if_present(default_cache / base_name, cache_dir / base_name)
-        if args.noise_type == "clean":
+        if is_clean_condition:
             _copy_if_present(default_cache / "X_raw.npy", cache_dir / "X_raw.npy")
             if nbands == 36:
                 _copy_if_present(default_cache / "X_mel.npy", cache_dir / "X_mel.npy")
@@ -205,24 +278,33 @@ def main(argv: Sequence[str] | None = None) -> None:
         (cache_dir / "X_raw.npy").is_file() and (cache_dir / "X_mel.npy").is_file()
     )
 
-    desc = f"Extracting ESC-50 (nbands={nbands}, {args.noise_type}"
+    tags = [f"nbands={nbands}", args.noise_type]
     if args.snr_db is not None:
-        desc += f"@{args.snr_db}dB"
-    desc += ")"
+        tags.append(f"{args.snr_db}dB")
+    if args.reverb_rt60:
+        tags.append(f"rt60={args.reverb_rt60}s")
+    if args.channel != "clean":
+        tags.append(args.channel)
+    if args.noise_comp != "none":
+        tags.append(f"comp={args.noise_comp}")
+    desc = f"Extracting ESC-50 ({', '.join(tags)})"
 
-    if args.noise_type == "clean":
+    if is_clean_condition:
         results = Parallel(n_jobs=args.workers)(
             delayed(extract_all)(path, ar_solver=ar_solver, nbands=nbands)
             for path in tqdm(audio_paths, total=len(audio_paths), desc=desc)
         )
     else:
         results = Parallel(n_jobs=args.workers)(
-            delayed(_extract_noisy_item)(
+            delayed(_extract_degraded_item)(
                 path,
                 ar_solver=ar_solver,
                 nbands=nbands,
                 noise_type=args.noise_type,
                 snr_db=args.snr_db,
+                reverb_rt60=args.reverb_rt60,
+                channel=args.channel,
+                noise_comp=args.noise_comp,
                 seed=args.seed + idx,
             )
             for idx, path in enumerate(tqdm(audio_paths, total=len(audio_paths), desc=desc))
@@ -240,7 +322,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     if not (cache_dir / "esc10.npy").is_file():
         np.save(cache_dir / "esc10.npy", metadata["esc10"].to_numpy(dtype=bool))
 
-    print(f"Saved ESC-50 caches (nbands={nbands}, {args.noise_type}) to {cache_dir} in {time.time() - start:.1f}s")
+    print(f"Saved ESC-50 caches ({', '.join(tags)}) to {cache_dir} in {time.time() - start:.1f}s")
 
 
 if __name__ == "__main__":

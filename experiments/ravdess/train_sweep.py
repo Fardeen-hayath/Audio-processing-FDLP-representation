@@ -382,7 +382,7 @@ def lookup_clean_baseline_acc(clean_exp_name, mode, clean_csv=LOG_CSV):
 def append_records(new_recs, log_csv=LOG_CSV, log_json=LOG_JSON):
     os.makedirs(os.path.dirname(log_csv), exist_ok=True)
     existing = []
-    if os.path.exists(log_json):
+    if os.path.exists(log_json) and os.path.getsize(log_json) > 0:
         with open(log_json, "r", encoding="utf-8") as f:
             existing = json.load(f)
     existing.extend(new_recs)

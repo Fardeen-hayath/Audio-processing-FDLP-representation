@@ -1,4 +1,4 @@
-"""Prepare Log-Mel and FDLP caches with speaker-disjoint RAVDESS folds (clean & noisy)."""
+"""Prepare Log-Mel and FDLP caches with speaker-disjoint RAVDESS folds (clean, noisy, reverb, channel)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ import librosa
 import numpy as np
 import soundfile as sf
 from joblib import Parallel, delayed
-from scipy.signal import resample_poly
+from scipy.signal import butter, fftconvolve, resample_poly, sosfilt
 from tqdm import tqdm
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -82,10 +82,28 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Target SNR in dB when --noise-type is not 'clean' (e.g., 20, 10, 5, 0).",
     )
     parser.add_argument(
+        "--reverb-rt60",
+        type=float,
+        default=None,
+        help="Optional synthetic Room Impulse Response RT60 in seconds (e.g., 0.3, 0.6).",
+    )
+    parser.add_argument(
+        "--channel",
+        choices=("clean", "telephone"),
+        default="clean",
+        help="Optional channel filter ('telephone' applies 300-3400 Hz bandpass).",
+    )
+    parser.add_argument(
+        "--noise-comp",
+        choices=("none", "floor_sub"),
+        default="none",
+        help="Optional sub-band FDLP envelope noise-floor compensation before log compression.",
+    )
+    parser.add_argument(
         "--seed",
         type=int,
         default=42,
-        help="Base RNG seed for deterministic noise mixing.",
+        help="Base RNG seed for deterministic noise/RIR generation.",
     )
     return parser.parse_args(argv)
 
@@ -93,6 +111,34 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def _copy_if_present(src: Path, dst: Path) -> None:
     if src.is_file() and not dst.exists():
         shutil.copy2(src, dst)
+
+
+def apply_reverb_rir(audio: np.ndarray, rt60: float | None, seed: int) -> np.ndarray:
+    if rt60 is None or rt60 <= 0.0:
+        return audio
+    rng = np.random.default_rng(seed + 100_000)
+    rir_len = max(16, int(SAMPLE_RATE * rt60))
+    t = np.arange(rir_len, dtype=np.float64) / SAMPLE_RATE
+    decay = np.exp(-6.907755278982137 * t / rt60)
+    rir = rng.standard_normal(rir_len) * decay
+    rir[0] = 1.0
+    rir /= np.sqrt(np.sum(rir**2)) + 1e-12
+    rev = fftconvolve(audio.astype(np.float64), rir, mode="full")[: len(audio)]
+    # Match RMS energy of dry signal so convolution does not alter global loudness
+    dry_rms = float(np.sqrt(np.mean(audio.astype(np.float64) ** 2)))
+    rev_rms = float(np.sqrt(np.mean(rev**2)))
+    if dry_rms > 1e-12 and rev_rms > 1e-12:
+        rev *= dry_rms / rev_rms
+    return rev.astype(np.float32)
+
+
+def apply_channel_filter(audio: np.ndarray, channel: str) -> np.ndarray:
+    if channel == "clean":
+        return audio
+    if channel == "telephone":
+        sos = butter(4, [300.0, 3400.0], btype="bandpass", fs=SAMPLE_RATE, output="sos")
+        return sosfilt(sos, audio.astype(np.float64)).astype(np.float32)
+    raise ValueError(f"Unsupported channel: {channel!r}")
 
 
 def add_noise_at_snr(
@@ -130,6 +176,22 @@ def add_noise_at_snr(
     return (audio + gain * noise).astype(np.float32)
 
 
+def compensate_fdlp_envelope(
+    fdlp_features: np.ndarray,
+    mode: str = "none",
+    alpha: float = 0.90,
+    beta: float = 0.05,
+    floor_percentile: float = 15.0,
+) -> np.ndarray:
+    """Suppress additive noise floor in sub-band Hilbert envelopes prior to log compression."""
+    if mode == "none":
+        return fdlp_features
+    if mode == "floor_sub":
+        noise_floor = np.percentile(fdlp_features, floor_percentile, axis=1, keepdims=True)
+        return np.maximum(fdlp_features - alpha * noise_floor, beta * noise_floor)
+    raise ValueError(f"Unsupported noise_comp mode: {mode!r}")
+
+
 def load_and_fix_audio(wav_path: Path) -> np.ndarray:
     audio, original_sr = sf.read(wav_path, dtype="float32")
     if audio.ndim > 1:
@@ -155,6 +217,7 @@ def extract_pair(
     audio: np.ndarray,
     ar_solver: ARSolver,
     nbands: int = N_BANDS,
+    noise_comp: str = "none",
 ) -> tuple[np.ndarray, np.ndarray]:
     _, mel_spectrum, _ = melfcc_python(
         audio,
@@ -172,6 +235,7 @@ def extract_pair(
     fdlp_features = generate_env_feats(
         pcm_samples, sr=SAMPLE_RATE, nochan=1, ar_solver=ar_solver, nbands=nbands
     )
+    fdlp_features = compensate_fdlp_envelope(fdlp_features, mode=noise_comp)
     log_fdlp = np.log(np.maximum(fdlp_features, 1e-12))
     log_fdlp = librosa.util.fix_length(log_fdlp, size=TARGET_FRAMES, axis=1)
     return log_mel.astype(np.float32), log_fdlp.astype(np.float32)
@@ -183,11 +247,16 @@ def _process_file(
     nbands: int,
     noise_type: str,
     snr_db: float | None,
+    reverb_rt60: float | None,
+    channel: str,
+    noise_comp: str,
     seed: int,
 ) -> tuple[np.ndarray, np.ndarray]:
     audio = load_and_fix_audio(wav_path)
+    audio = apply_reverb_rir(audio, rt60=reverb_rt60, seed=seed)
+    audio = apply_channel_filter(audio, channel=channel)
     audio = add_noise_at_snr(audio, noise_type=noise_type, snr_db=snr_db, seed=seed)
-    return extract_pair(audio, ar_solver, nbands=nbands)
+    return extract_pair(audio, ar_solver, nbands=nbands, noise_comp=noise_comp)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -223,6 +292,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     skipped = 0
     ar_solver: ARSolver = args.ar_solver
     nbands = args.nbands
+    is_clean_condition = (
+        args.noise_type == "clean"
+        and (args.reverb_rt60 is None or args.reverb_rt60 <= 0.0)
+        and args.channel == "clean"
+    )
 
     for wav_path in wav_files:
         parts = wav_path.stem.split("-")
@@ -247,17 +321,22 @@ def main(argv: Sequence[str] | None = None) -> None:
     start = time.time()
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    # Reuse labels/folds (and clean 36-band Mel) from default cache when building variant caches
     if cache_dir != default_cache:
         for base_name in ("y.npy", "folds.npy"):
             _copy_if_present(default_cache / base_name, cache_dir / base_name)
-        if nbands == N_BANDS and args.noise_type == "clean":
+        if nbands == N_BANDS and is_clean_condition:
             _copy_if_present(default_cache / "X_mel.npy", cache_dir / "X_mel.npy")
 
-    desc = f"Extracting RAVDESS (nbands={nbands}, {args.noise_type}"
+    tags = [f"nbands={nbands}", args.noise_type]
     if args.snr_db is not None:
-        desc += f"@{args.snr_db}dB"
-    desc += ")"
+        tags.append(f"{args.snr_db}dB")
+    if args.reverb_rt60:
+        tags.append(f"rt60={args.reverb_rt60}s")
+    if args.channel != "clean":
+        tags.append(args.channel)
+    if args.noise_comp != "none":
+        tags.append(f"comp={args.noise_comp}")
+    desc = f"Extracting RAVDESS ({', '.join(tags)})"
 
     results = Parallel(n_jobs=args.workers)(
         delayed(_process_file)(
@@ -266,6 +345,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             nbands=nbands,
             noise_type=args.noise_type,
             snr_db=args.snr_db,
+            reverb_rt60=args.reverb_rt60,
+            channel=args.channel,
+            noise_comp=args.noise_comp,
             seed=args.seed + index,
         )
         for index, wav_path in enumerate(
@@ -284,7 +366,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         np.save(cache_dir / "folds.npy", np.asarray(folds, dtype=np.int64))
 
     print(
-        f"Saved {len(labels)} samples (nbands={nbands}) to {cache_dir} "
+        f"Saved {len(labels)} samples ({', '.join(tags)}) to {cache_dir} "
         f"(skipped {skipped}; five actor-disjoint folds) in {time.time() - start:.1f}s."
     )
 
