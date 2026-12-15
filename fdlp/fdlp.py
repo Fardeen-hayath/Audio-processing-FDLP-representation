@@ -385,15 +385,11 @@ def generate_env_feats(
     nochan: int = 1,
     ar_solver: ARSolver = "normal_eq",
     nbands: int = 36,
+    do_gain_norm: bool = True,
 ) -> np.ndarray:
     """
     Extract FDLP envelope energies from channel-first audio samples.
-
-    ``ar_solver`` selects the autoregressive fitting method. The default,
-    ``"normal_eq"``, matches the classification implementation; use ``"lstsq"``
-    to reproduce the original notebook solver.
     """
-    do_gain_norm = True
     ceps = 14
     flen = int(0.025 * sr)
     fhop = int(0.010 * sr)
@@ -447,10 +443,8 @@ def aud_feats_no_vad_3Channel(
     fs: int = 16000,
     ar_solver: ARSolver = "normal_eq",
     nbands: int = 36,
+    do_gain_norm: bool = True,
 ) -> np.ndarray:
-    """
-    Main entry point for extracting FDLP features from a .wav audio file.
-    """
     infile = os.fspath(infile)
     outfile = os.fspath(outfile)
     if isinstance(fs, str):
@@ -463,16 +457,14 @@ def aud_feats_no_vad_3Channel(
     if y1.ndim == 1:
         y1 = y1[:, np.newaxis]
 
-    # Convert to 16-bit PCM scale matching standard feature extractors
     samples = (y1.T * (2 ** 15)).astype(np.float64)
     nochan = samples.shape[0]
 
     cepstra = generate_env_feats(
-        samples, fs, nochan, ar_solver=ar_solver, nbands=nbands
+        samples, fs, nochan, ar_solver=ar_solver, nbands=nbands, do_gain_norm=do_gain_norm
     )
     cepstra = np.log(np.maximum(cepstra, 1e-12))
 
-    # Save features as numpy binary (.npy)
     os.makedirs(os.path.dirname(outfile) if os.path.dirname(outfile) else ".", exist_ok=True)
     npy_path = outfile.replace(".h5", ".npy")
     np.save(npy_path, cepstra)
@@ -525,16 +517,15 @@ def process_list(
     in_list: Union[str, os.PathLike],
     ar_solver: ARSolver = "normal_eq",
     nbands: int = 36,
+    do_gain_norm: bool = True,
 ) -> Dict[str, np.ndarray]:
-    """
-    Processes each audio entry specified in the batch list.
-    """
     df = pd.read_csv(in_list, sep=r"\s+", header=None, names=["xaa", "xab", "xac"])
     results = {}
     for i, row in df.iterrows():
         print(f"Processing {i + 1} of {len(df)}: {row['xaa']} ...")
         feats = aud_feats_no_vad_3Channel(
-            row["xaa"], row["xab"], row["xac"], ar_solver=ar_solver, nbands=nbands
+            row["xaa"], row["xab"], row["xac"],
+            ar_solver=ar_solver, nbands=nbands, do_gain_norm=do_gain_norm,
         )
         results[row["xaa"]] = feats
     return results
@@ -546,22 +537,8 @@ def extract_all(
     target_frames: int = 500,
     ar_solver: ARSolver = "normal_eq",
     nbands: int = 36,
+    do_gain_norm: bool = True,
 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Load a five-second clip and return its waveform, log-Mel and log-FDLP data.
-
-    Args:
-        wav_path: Audio file path.
-        target_sr: Sample rate used for feature extraction.
-        target_frames: Number of output frames for both feature matrices.
-        ar_solver: ``"normal_eq"`` (default) or ``"lstsq"`` for AR fitting.
-        nbands: Number of Mel sub-bands for both log-Mel and log-FDLP features.
-
-    Returns:
-        - raw waveform (float32, shape (target_sr * 5,))
-        - log-mel spectrogram (float32, shape (nbands, target_frames))
-        - log-FDLP envelope features (float32, shape (nbands, target_frames))
-    """
     y_orig, sr_orig = sf.read(wav_path, dtype="float32")
     if y_orig.ndim > 1:
         y_orig = y_orig.mean(axis=1)
@@ -579,7 +556,6 @@ def extract_all(
     else:
         y = y[:target_len]
 
-    # 1. Log-Mel Spectrogram -> shape (nbands, target_frames)
     _, mel_spec, _ = melfcc_python(
         y,
         sr=target_sr,
@@ -592,10 +568,9 @@ def extract_all(
     log_mel = np.log(np.maximum(mel_spec, 1e-10))
     log_mel = librosa.util.fix_length(log_mel, size=target_frames, axis=1)
 
-    # 2. FDLP Representation -> shape (nbands, target_frames)
     samples_pcm = (y[np.newaxis, :] * (2**15)).astype(np.float64)
     fdlp_raw = generate_env_feats(
-        samples_pcm, sr=target_sr, nochan=1, ar_solver=ar_solver, nbands=nbands
+        samples_pcm, sr=target_sr, nochan=1, ar_solver=ar_solver, nbands=nbands, do_gain_norm=do_gain_norm
     )
     log_fdlp = np.log(np.maximum(fdlp_raw, 1e-12))
     log_fdlp = librosa.util.fix_length(log_fdlp, size=target_frames, axis=1)
