@@ -1,0 +1,53 @@
+{
+  "datasets": ["esc50", "ravdess"],
+  "nbands": [24, 36],
+  "defaults": {
+    "epochs": 80,
+    "lr": 0.001,
+    "weight_decay": 0.0005,
+    "channels": [64, 128, 256, 512],
+    "dropout": 0.35,
+    "pooling": "avg+max",
+    "label_smoothing": 0.05,
+    "norm": true,
+    "specaug": false,
+    "freq_mask_max": 4
+  },
+  "runs": [
+    {
+      "tag": "fdlp_cnn2d_e80_lr1e-3_do35_norm1",
+      "mode": "fdlp",
+      "arch": "cnn2d"
+    },
+    {
+      "tag": "fdlp_cnn2d_e80_lr5e-4_do42_norm0",
+      "mode": "fdlp",
+      "arch": "cnn2d",
+      "lr": 0.0005,
+      "dropout": 0.42,
+      "norm": false
+    },
+    {
+      "tag": "mel_cnn2d_e80_lr1e-3_do40_norm1",
+      "mode": "mel",
+      "arch": "cnn2d",
+      "dropout": 0.40
+    },
+    {
+      "tag": "fdlp_bigru_e80_lr1e-3_do35_perband",
+      "mode": "fdlp",
+      "arch": "bigru",
+      "gru_hidden": 128,
+      "gru_layers": 2,
+      "norm": "per_band"
+    },
+    {
+      "tag": "fusion_gated_cnn2d_e60_lr1e-3_do40",
+      "mode": "fusion",
+      "arch": "cnn2d",
+      "fusion_type": "gated",
+      "epochs": 60,
+      "dropout": 0.40
+    }
+  ]
+}

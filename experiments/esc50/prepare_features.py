@@ -2,8 +2,17 @@
 
 from __future__ import annotations
 
-import argparse
 import os
+
+# Must be set before importing numpy / scipy / librosa so worker processes do not oversubscribe threads.
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("NUMBA_NUM_THREADS", "1")
+
+import argparse
+from concurrent.futures import ProcessPoolExecutor
+import math
 import shutil
 import sys
 import time
@@ -14,7 +23,6 @@ import librosa
 import numpy as np
 import pandas as pd
 import soundfile as sf
-from joblib import Parallel, delayed
 from scipy.signal import butter, fftconvolve, resample_poly, sosfilt
 from tqdm import tqdm
 
@@ -22,20 +30,25 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from fdlp import ARSolver, extract_all, generate_env_feats, melfcc_python
+from fdlp import ARSolver, generate_env_feats, melfcc_python  # noqa: E402
 
 SAMPLE_RATE = 16000
-TARGET_LEN = SAMPLE_RATE * 5
+DURATION_SECONDS = 5.0
+TARGET_LEN = int(SAMPLE_RATE * DURATION_SECONDS)
 TARGET_FRAMES = 500
+DEFAULT_NBANDS = 36
+DEFAULT_DATA_DIR = Path(__file__).resolve().parent / "data" / "ESC-50-master"
 DEFAULT_CACHE_DIR = Path(__file__).resolve().parent / "cache"
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
+        "--data-dir",
         "--dataset-dir",
+        dest="data_dir",
         type=Path,
-        default=Path(__file__).resolve().parent / "data" / "ESC-50-master",
+        default=DEFAULT_DATA_DIR,
         help="Extracted ESC-50 dataset directory containing audio/ and meta/.",
     )
     parser.add_argument(
@@ -47,8 +60,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--nbands",
         type=int,
-        default=36,
-        help="Number of Mel sub-bands for Log-Mel and FDLP extraction (default: 36).",
+        default=DEFAULT_NBANDS,
+        help=f"Number of Mel sub-bands for Log-Mel and FDLP extraction (default: {DEFAULT_NBANDS}).",
     )
     parser.add_argument(
         "--workers",
@@ -61,6 +74,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         choices=("normal_eq", "lstsq"),
         default="normal_eq",
         help="Autoregressive solver used by FDLP.",
+    )
+    parser.add_argument(
+        "--fdlp-only",
+        action="store_true",
+        help="Skip Log-Mel extraction and only write FDLP caches (plus labels/folds).",
     )
     parser.add_argument(
         "--noise-type",
@@ -133,7 +151,12 @@ def apply_channel_filter(audio: np.ndarray, channel: str) -> np.ndarray:
     raise ValueError(f"Unsupported channel: {channel!r}")
 
 
-def add_noise_at_snr(audio: np.ndarray, noise_type: str, snr_db: float | None, seed: int) -> np.ndarray:
+def add_noise_at_snr(
+    audio: np.ndarray,
+    noise_type: str,
+    snr_db: float | None,
+    seed: int,
+) -> np.ndarray:
     if noise_type == "clean":
         return audio
     if snr_db is None:
@@ -169,6 +192,7 @@ def compensate_fdlp_envelope(
     beta: float = 0.05,
     floor_percentile: float = 15.0,
 ) -> np.ndarray:
+    """Suppress additive noise floor in sub-band Hilbert envelopes prior to log compression."""
     if mode == "none":
         return fdlp_features
     if mode == "floor_sub":
@@ -177,47 +201,68 @@ def compensate_fdlp_envelope(
     raise ValueError(f"Unsupported noise_comp mode: {mode!r}")
 
 
-def _extract_degraded_item(
-    wav_path: Path,
-    ar_solver: ARSolver,
-    nbands: int,
-    noise_type: str,
-    snr_db: float | None,
-    reverb_rt60: float | None,
-    channel: str,
-    noise_comp: str,
-    seed: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def load_and_fix_audio(wav_path: Path) -> np.ndarray:
     audio, original_sr = sf.read(wav_path, dtype="float32")
     if audio.ndim > 1:
         audio = audio.mean(axis=1)
-    if original_sr == SAMPLE_RATE:
-        resampled = audio
-    elif original_sr == 44100:
-        resampled = resample_poly(audio, up=160, down=441)
+
+    if original_sr != SAMPLE_RATE:
+        g = math.gcd(int(original_sr), SAMPLE_RATE)
+        audio = resample_poly(audio, SAMPLE_RATE // g, int(original_sr) // g)
+
+    if len(audio) < TARGET_LEN:
+        audio = np.pad(audio, (0, TARGET_LEN - len(audio)))
     else:
-        resampled = librosa.resample(audio, orig_sr=original_sr, target_sr=SAMPLE_RATE)
+        audio = audio[:TARGET_LEN]
+    return audio.astype(np.float32)
 
-    if len(resampled) < TARGET_LEN:
-        resampled = np.pad(resampled, (0, TARGET_LEN - len(resampled)))
-    else:
-        resampled = resampled[:TARGET_LEN]
 
-    degraded = resampled.astype(np.float32)
-    degraded = apply_reverb_rir(degraded, rt60=reverb_rt60, seed=seed)
-    degraded = apply_channel_filter(degraded, channel=channel)
-    degraded = add_noise_at_snr(degraded, noise_type=noise_type, snr_db=snr_db, seed=seed)
+def _process_item(
+    task: tuple[Path, ARSolver, int, bool, str, float | None, float | None, str, str, int],
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray]:
+    (
+        wav_path,
+        ar_solver,
+        nbands,
+        fdlp_only,
+        noise_type,
+        snr_db,
+        reverb_rt60,
+        channel,
+        noise_comp,
+        seed,
+    ) = task
 
-    _, mel_spectrum, _ = melfcc_python(
-        degraded, sr=SAMPLE_RATE, wintime=0.025, hoptime=0.010, minfreq=0, maxfreq=SAMPLE_RATE // 2, nbands=nbands
+    audio = load_and_fix_audio(wav_path)
+    audio = apply_reverb_rir(audio, rt60=reverb_rt60, seed=seed)
+    audio = apply_channel_filter(audio, channel=channel)
+    audio = add_noise_at_snr(audio, noise_type=noise_type, snr_db=snr_db, seed=seed)
+
+    log_mel: np.ndarray | None = None
+    if not fdlp_only:
+        _, mel_spectrum, _ = melfcc_python(
+            audio,
+            sr=SAMPLE_RATE,
+            wintime=0.025,
+            hoptime=0.010,
+            minfreq=0,
+            maxfreq=SAMPLE_RATE // 2,
+            nbands=nbands,
+        )
+        log_mel = librosa.util.fix_length(
+            np.log(np.maximum(mel_spectrum, 1e-10)), size=TARGET_FRAMES, axis=1
+        ).astype(np.float32)
+
+    pcm_samples = (audio[np.newaxis, :] * (2**15)).astype(np.float64)
+    fdlp_feats = generate_env_feats(
+        pcm_samples, sr=SAMPLE_RATE, nochan=1, ar_solver=ar_solver, nbands=nbands
     )
-    log_mel = librosa.util.fix_length(np.log(np.maximum(mel_spectrum, 1e-10)), size=TARGET_FRAMES, axis=1)
-
-    pcm_samples = (degraded[np.newaxis, :] * (2**15)).astype(np.float64)
-    fdlp_feats = generate_env_feats(pcm_samples, sr=SAMPLE_RATE, nochan=1, ar_solver=ar_solver, nbands=nbands)
     fdlp_feats = compensate_fdlp_envelope(fdlp_feats, mode=noise_comp)
-    log_fdlp = librosa.util.fix_length(np.log(np.maximum(fdlp_feats, 1e-12)), size=TARGET_FRAMES, axis=1)
-    return degraded, log_mel.astype(np.float32), log_fdlp.astype(np.float32)
+    log_fdlp = librosa.util.fix_length(
+        np.log(np.maximum(fdlp_feats, 1e-12)), size=TARGET_FRAMES, axis=1
+    ).astype(np.float32)
+
+    return audio, log_mel, log_fdlp
 
 
 def main(argv: Sequence[str] | None = None) -> None:
@@ -229,7 +274,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.noise_type != "clean" and args.snr_db is None:
         raise ValueError("--snr-db is required when --noise-type is not 'clean'")
 
-    dataset_dir = args.dataset_dir.expanduser().resolve()
+    data_dir = args.data_dir.expanduser().resolve()
     cache_dir = args.cache_dir.expanduser().resolve()
     default_cache = DEFAULT_CACHE_DIR.expanduser().resolve()
     nbands = args.nbands
@@ -241,17 +286,19 @@ def main(argv: Sequence[str] | None = None) -> None:
         and args.noise_comp == "none"
     )
 
-    cache_names = ("X_mel.npy", "X_fdlp.npy", "y.npy", "folds.npy", "esc10.npy")
-    if all((cache_dir / name).is_file() for name in cache_names):
+    required = ("X_fdlp.npy", "y.npy", "folds.npy", "esc10.npy")
+    if not args.fdlp_only:
+        required = ("X_mel.npy",) + required
+    if all((cache_dir / name).is_file() for name in required):
         print(f"All ESC-50 feature caches already exist under {cache_dir}; leaving them unchanged.")
         return
 
-    metadata_path = dataset_dir / "meta" / "esc50.csv"
-    audio_dir = dataset_dir / "audio"
+    metadata_path = data_dir / "meta" / "esc50.csv"
+    audio_dir = data_dir / "audio"
     if not metadata_path.is_file() or not audio_dir.is_dir():
         raise FileNotFoundError(
-            f"ESC-50 data not found under {dataset_dir}. Download and extract "
-            "ESC-50, then pass --dataset-dir pointing to its root."
+            f"ESC-50 data not found under {data_dir}. Download and extract "
+            "ESC-50, then pass --data-dir pointing to its root."
         )
 
     metadata = pd.read_csv(metadata_path)
@@ -263,20 +310,17 @@ def main(argv: Sequence[str] | None = None) -> None:
             f"first missing file: {missing[0]}"
         )
 
-    start = time.time()
     cache_dir.mkdir(parents=True, exist_ok=True)
-
     if cache_dir != default_cache:
         for base_name in ("y.npy", "folds.npy", "esc10.npy"):
             _copy_if_present(default_cache / base_name, cache_dir / base_name)
         if is_clean_condition:
             _copy_if_present(default_cache / "X_raw.npy", cache_dir / "X_raw.npy")
-            if nbands == 36:
+            if nbands == DEFAULT_NBANDS:
                 _copy_if_present(default_cache / "X_mel.npy", cache_dir / "X_mel.npy")
 
-    need_raw_and_mel = not (
-        (cache_dir / "X_raw.npy").is_file() and (cache_dir / "X_mel.npy").is_file()
-    )
+    need_raw = not (cache_dir / "X_raw.npy").is_file()
+    need_mel = (not args.fdlp_only) and not (cache_dir / "X_mel.npy").is_file()
 
     tags = [f"nbands={nbands}", args.noise_type]
     if args.snr_db is not None:
@@ -289,31 +333,62 @@ def main(argv: Sequence[str] | None = None) -> None:
         tags.append(f"comp={args.noise_comp}")
     desc = f"Extracting ESC-50 ({', '.join(tags)})"
 
-    if is_clean_condition:
-        results = Parallel(n_jobs=args.workers)(
-            delayed(extract_all)(path, ar_solver=ar_solver, nbands=nbands)
-            for path in tqdm(audio_paths, total=len(audio_paths), desc=desc)
+    tasks = [
+        (
+            path,
+            ar_solver,
+            nbands,
+            not need_mel,
+            args.noise_type,
+            args.snr_db,
+            args.reverb_rt60,
+            args.channel,
+            args.noise_comp,
+            args.seed + idx,
         )
-    else:
-        results = Parallel(n_jobs=args.workers)(
-            delayed(_extract_degraded_item)(
-                path,
-                ar_solver=ar_solver,
-                nbands=nbands,
-                noise_type=args.noise_type,
-                snr_db=args.snr_db,
-                reverb_rt60=args.reverb_rt60,
-                channel=args.channel,
-                noise_comp=args.noise_comp,
-                seed=args.seed + idx,
-            )
-            for idx, path in enumerate(tqdm(audio_paths, total=len(audio_paths), desc=desc))
-        )
+        for idx, path in enumerate(audio_paths)
+    ]
 
-    if need_raw_and_mel:
-        np.save(cache_dir / "X_raw.npy", np.stack([item[0] for item in results]).astype(np.float32))
-        np.save(cache_dir / "X_mel.npy", np.stack([item[1] for item in results]).astype(np.float32))
-    np.save(cache_dir / "X_fdlp.npy", np.stack([item[2] for item in results]).astype(np.float32))
+    n_samples = len(tasks)
+    X_raw = np.empty((n_samples, TARGET_LEN), dtype=np.float32) if need_raw else None
+    X_mel = np.empty((n_samples, nbands, TARGET_FRAMES), dtype=np.float32) if need_mel else None
+    X_fdlp = np.empty((n_samples, nbands, TARGET_FRAMES), dtype=np.float32)
+
+    start = time.time()
+    print(f"Warming up on 1 clip before starting {args.workers} workers...", flush=True)
+    raw_0, mel_0, fdlp_0 = _process_item(tasks[0])
+    if X_raw is not None:
+        X_raw[0] = raw_0
+    if X_mel is not None and mel_0 is not None:
+        X_mel[0] = mel_0
+    X_fdlp[0] = fdlp_0
+
+    pbar = tqdm(
+        total=n_samples,
+        initial=1,
+        desc=desc,
+        disable=False,
+        mininterval=0.5,
+        file=sys.stdout,
+    )
+    with ProcessPoolExecutor(max_workers=args.workers) as executor:
+        for offset, (raw_i, mel_i, fdlp_i) in enumerate(
+            executor.map(_process_item, tasks[1:], chunksize=1),
+            start=1,
+        ):
+            if X_raw is not None:
+                X_raw[offset] = raw_i
+            if X_mel is not None and mel_i is not None:
+                X_mel[offset] = mel_i
+            X_fdlp[offset] = fdlp_i
+            pbar.update(1)
+    pbar.close()
+
+    if X_raw is not None:
+        np.save(cache_dir / "X_raw.npy", X_raw)
+    if X_mel is not None:
+        np.save(cache_dir / "X_mel.npy", X_mel)
+    np.save(cache_dir / "X_fdlp.npy", X_fdlp)
 
     if not (cache_dir / "y.npy").is_file():
         np.save(cache_dir / "y.npy", metadata["target"].to_numpy(dtype=np.int64))
@@ -322,7 +397,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     if not (cache_dir / "esc10.npy").is_file():
         np.save(cache_dir / "esc10.npy", metadata["esc10"].to_numpy(dtype=bool))
 
-    print(f"Saved ESC-50 caches ({', '.join(tags)}) to {cache_dir} in {time.time() - start:.1f}s")
+    print(
+        f"Saved {n_samples} ESC-50 samples ({', '.join(tags)}, shape={X_fdlp.shape}) "
+        f"to {cache_dir} in {time.time() - start:.1f}s.",
+        flush=True,
+    )
 
 
 if __name__ == "__main__":

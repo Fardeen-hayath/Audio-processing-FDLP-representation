@@ -50,5 +50,23 @@ Classification/
 experiments/*/data/
 experiments/*/cache/
 
-`n.venv/`nexperiments/*/cache*/`n
+
 experiments/report_figures/*.png
+fdlp_empirical_evaluation_report.md
+fdlp_empirical_evaluation_report.pdf
+diagnostic.py
+diagnostic_results.json
+experiments/urbansound8k/cache*/
+
+# Virtual environments & caches (clean rules)
+.venv/
+experiments/*/cache*/
+
+# Stray UrbanSound8K metadata files
+experiments/urbansound8k/UrbanSound8K.csv
+experiments/urbansound8k/UrbanSound8K_README.txt
+
+# Local smoke test files
+smoke_config.json
+test_all_configs.py
+_smoke_tmp/

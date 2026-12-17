@@ -1,4 +1,4 @@
-"""10-fold official cross-validation benchmark for UrbanSound8K (Log-Mel vs. FDLP)."""
+"""10-fold official cross-validation benchmark for UrbanSound8K (Log-Mel, FDLP, Fusion, Clean/Noisy)."""
 
 import argparse
 import gc
@@ -18,14 +18,18 @@ RESULTS_DIR = os.path.join(SCRIPT_DIR, "results")
 CKPT_DIR = os.path.join(RESULTS_DIR, "checkpoints")
 LOG_CSV = os.path.join(RESULTS_DIR, "experiment_log_us8k.csv")
 LOG_JSON = os.path.join(RESULTS_DIR, "experiment_log_us8k.json")
+NOISY_LOG_CSV = os.path.join(RESULTS_DIR, "experiment_log_us8k_noisy.csv")
+NOISY_LOG_JSON = os.path.join(RESULTS_DIR, "experiment_log_us8k_noisy.json")
 
 REP_LABELS = {
     ("mel", "cnn2d"): "Log-Mel (2D CNN)",
     ("fdlp", "cnn2d"): "FDLP Gain-Norm (2D CNN)",
     ("fdlp_nonorm", "cnn2d"): "FDLP No-Gain-Norm (2D CNN)",
+    ("fusion", "cnn2d"): "Log-Mel + FDLP Fusion (2D CNN)",
     ("mel", "bigru"): "Log-Mel (BiGRU+Attn)",
     ("fdlp", "bigru"): "FDLP Gain-Norm (BiGRU+Attn)",
     ("fdlp_nonorm", "bigru"): "FDLP No-Gain-Norm (BiGRU+Attn)",
+    ("fusion", "bigru"): "Log-Mel + FDLP Fusion (BiGRU+Attn)",
 }
 
 
@@ -40,27 +44,18 @@ def _to_nchw(arr: np.ndarray) -> np.ndarray:
     return arr[:, None, :, :] if arr.ndim == 3 else arr
 
 
-def standardize_fold_pair(x_tr: np.ndarray, x_te: np.ndarray, mode: str | bool = True, clip_val: float = 10.0):
-    tr = np.nan_to_num(x_tr.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
-    te = np.nan_to_num(x_te.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+def standardize_fold_pair(x_tr: np.ndarray, x_te: np.ndarray, mode: str | bool = True):
     if mode is False or mode == "none":
-        return tr, te
+        return x_tr.astype(np.float32, copy=False), x_te.astype(np.float32, copy=False)
     if mode == "per_band":
-        # Per-sample, per-band z-score across time (axis=3)
-        tr_mean = tr.mean(axis=3, keepdims=True)
-        tr_std = np.where(tr.std(axis=3, keepdims=True) < 1e-6, 1.0, tr.std(axis=3, keepdims=True))
-        te_mean = te.mean(axis=3, keepdims=True)
-        te_std = np.where(te.std(axis=3, keepdims=True) < 1e-6, 1.0, te.std(axis=3, keepdims=True))
-        return (
-            np.clip((tr - tr_mean) / tr_std, -clip_val, clip_val),
-            np.clip((te - te_mean) / te_std, -clip_val, clip_val),
-        )
-    mean = tr.mean(axis=(0, 2, 3), keepdims=True)
-    std = tr.std(axis=(0, 2, 3), keepdims=True)
-    std = np.where(std < 1e-6, 1.0, std)
+        mean = x_tr.mean(axis=(0, 3), keepdims=True)
+        std = x_tr.std(axis=(0, 3), keepdims=True) + 1e-6
+    else:
+        mean = x_tr.mean()
+        std = x_tr.std() + 1e-6
     return (
-        np.clip((tr - mean) / std, -clip_val, clip_val),
-        np.clip((te - mean) / std, -clip_val, clip_val),
+        np.clip((x_tr - mean) / std, -10.0, 10.0).astype(np.float32, copy=False),
+        np.clip((x_te - mean) / std, -10.0, 10.0).astype(np.float32, copy=False),
     )
 
 
@@ -79,15 +74,8 @@ def spec_augment_batch(bx: torch.Tensor, freq_mask_max: int = 4, time_mask_max: 
     return out
 
 
-class TunableCNN2D(nn.Module):
-    def __init__(
-        self,
-        in_channels: int,
-        num_classes: int,
-        channels=(64, 128, 256, 512),
-        dropout: float = 0.40,
-        pooling: str = "avg+max",
-    ):
+class ConvBackbone(nn.Module):
+    def __init__(self, in_channels: int, channels=(64, 128, 256, 512), pooling: str = "avg+max"):
         super().__init__()
         layers = []
         prev_c = in_channels
@@ -101,13 +89,10 @@ class TunableCNN2D(nn.Module):
                 layers.append(nn.MaxPool2d(2))
             prev_c = c
         self.net = nn.Sequential(*layers)
+        self.pooling = pooling
         self.avg_pool = nn.AdaptiveAvgPool2d((1, 1)) if "avg" in pooling else None
         self.max_pool = nn.AdaptiveMaxPool2d((1, 1)) if "max" in pooling else None
-        out_dim = prev_c * 2 if pooling == "avg+max" else prev_c
-        self.head = nn.Sequential(
-            nn.Dropout(dropout),
-            nn.Linear(out_dim, num_classes),
-        )
+        self.out_dim = prev_c * 2 if pooling == "avg+max" else prev_c
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         feat = self.net(x)
@@ -116,48 +101,129 @@ class TunableCNN2D(nn.Module):
             parts.append(self.avg_pool(feat).flatten(1))
         if self.max_pool is not None:
             parts.append(self.max_pool(feat).flatten(1))
-        pooled = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
-        return self.head(pooled)
+        return parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+
+
+class TunableCNN2D(nn.Module):
+    def __init__(
+        self,
+        in_channels: int,
+        num_classes: int,
+        channels=(64, 128, 256, 512),
+        dropout: float = 0.40,
+        pooling: str = "avg+max",
+    ):
+        super().__init__()
+        self.backbone = ConvBackbone(in_channels, channels=channels, pooling=pooling)
+        self.head = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(self.backbone.out_dim, num_classes),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.head(self.backbone(x))
+
+
+class FusionCNN2D(nn.Module):
+    def __init__(
+        self,
+        num_classes: int,
+        fusion_type: str = "gated",
+        channels=(64, 128, 256, 512),
+        dropout: float = 0.42,
+        pooling: str = "avg+max",
+    ):
+        super().__init__()
+        self.mel_branch = ConvBackbone(1, channels=channels, pooling=pooling)
+        self.fdlp_branch = ConvBackbone(1, channels=channels, pooling=pooling)
+        dim = self.mel_branch.out_dim
+        self.fusion_type = fusion_type
+
+        if fusion_type == "gated":
+            self.gate = nn.Sequential(
+                nn.Linear(dim * 2, dim),
+                nn.Sigmoid(),
+            )
+            head_in = dim
+        elif fusion_type == "concat":
+            head_in = dim * 2
+        else:
+            raise ValueError(f"Unsupported fusion_type: {fusion_type}")
+
+        self.head = nn.Sequential(
+            nn.Dropout(dropout),
+            nn.Linear(head_in, num_classes),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h_mel = self.mel_branch(x[:, 0:1])
+        h_fdlp = self.fdlp_branch(x[:, 1:2])
+        if self.fusion_type == "gated":
+            alpha = self.gate(torch.cat([h_mel, h_fdlp], dim=1))
+            fused = alpha * h_mel + (1.0 - alpha) * h_fdlp
+        else:
+            fused = torch.cat([h_mel, h_fdlp], dim=1)
+        return self.head(fused)
 
 
 class TunableBiGRU(nn.Module):
     def __init__(
         self,
-        in_channels: int,
-        nbands: int,
+        input_dim: int,
         num_classes: int,
-        hidden_size: int = 128,
-        num_layers: int = 2,
+        gru_hidden: int = 128,
+        gru_layers: int = 2,
         dropout: float = 0.35,
     ):
         super().__init__()
         self.gru = nn.GRU(
-            input_size=in_channels * nbands,
-            hidden_size=hidden_size,
-            num_layers=num_layers,
+            input_size=input_dim,
+            hidden_size=gru_hidden,
+            num_layers=gru_layers,
             batch_first=True,
             bidirectional=True,
-            dropout=dropout if num_layers > 1 else 0.0,
+            dropout=dropout if gru_layers > 1 else 0.0,
         )
-        self.attention = nn.Sequential(
-            nn.Linear(hidden_size * 2, 128),
-            nn.Tanh(),
-            nn.Linear(128, 1),
-        )
+        self.attn = nn.Linear(gru_hidden * 2, 1)
         self.head = nn.Sequential(
-            nn.Linear(hidden_size * 2, 128),
-            nn.ReLU(inplace=True),
             nn.Dropout(dropout),
-            nn.Linear(128, num_classes),
+            nn.Linear(gru_hidden * 2, num_classes),
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        b, c, h, w = x.shape
-        seq = x.reshape(b, c * h, w).transpose(1, 2)
-        gru_out, _ = self.gru(seq)
-        weights = torch.softmax(self.attention(gru_out), dim=1)
-        context = torch.sum(weights * gru_out, dim=1)
-        return self.head(context)
+        # x: (B, C, F, T) -> (B, T, C*F)
+        b, c, f, t = x.shape
+        seq = x.reshape(b, c * f, t).transpose(1, 2)
+        out, _ = self.gru(seq)
+        weights = torch.softmax(self.attn(out), dim=1)
+        pooled = (out * weights).sum(dim=1)
+        return self.head(pooled)
+
+
+def lookup_clean_baseline_acc(clean_baseline_exp: str | None, log_csv: str = LOG_CSV) -> float | None:
+    if not clean_baseline_exp or not os.path.exists(log_csv):
+        return None
+    df = pd.read_csv(log_csv)
+    if "exp_name" not in df.columns or "mean_acc" not in df.columns:
+        return None
+    matches = df[df["exp_name"] == clean_baseline_exp]
+    if matches.empty:
+        return None
+    return float(matches.iloc[-1]["mean_acc"])
+
+
+def append_records(new_recs: list[dict], json_path: str = LOG_JSON, csv_path: str = LOG_CSV) -> pd.DataFrame:
+    os.makedirs(RESULTS_DIR, exist_ok=True)
+    existing = []
+    if os.path.exists(json_path):
+        with open(json_path, "r", encoding="utf-8") as f:
+            existing = json.load(f)
+    existing.extend(new_recs)
+    with open(json_path, "w", encoding="utf-8") as f:
+        json.dump(existing, f, indent=2)
+    df = pd.DataFrame(existing)
+    df.to_csv(csv_path, index=False)
+    return df
 
 
 def run_one_fold(
@@ -173,6 +239,7 @@ def run_one_fold(
     weight_decay: float,
     use_specaug: bool,
     freq_mask_max: int,
+    time_mask_max: int,
     label_smoothing: float,
     device: torch.device,
 ):
@@ -202,7 +269,7 @@ def run_one_fold(
             bx = X_tr[idx]
             by = y_tr[idx]
             if use_specaug:
-                bx = spec_augment_batch(bx, freq_mask_max=freq_mask_max)
+                bx = spec_augment_batch(bx, freq_mask_max=freq_mask_max, time_mask_max=time_mask_max)
 
             optimizer.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=amp_dtype):
@@ -245,55 +312,65 @@ def run_one_fold(
     return best_acc, best_f1, best_train_acc, best_preds, best_state
 
 
-def append_records(new_recs: list[dict]) -> pd.DataFrame:
-    os.makedirs(RESULTS_DIR, exist_ok=True)
-    existing = []
-    if os.path.exists(LOG_JSON) and os.path.getsize(LOG_JSON) > 0:
-        with open(LOG_JSON, "r", encoding="utf-8") as f:
-            existing = json.load(f)
-    existing.extend(new_recs)
-    with open(LOG_JSON, "w", encoding="utf-8") as f:
-        json.dump(existing, f, indent=2)
-    df = pd.DataFrame(existing)
-    df.to_csv(LOG_CSV, index=False)
-    return df
-
-
 def run_experiment(
     exp_name: str,
     mode: str = "fdlp",
     arch: str = "cnn2d",
+    fusion_type: str = "gated",
+    gru_hidden: int = 128,
+    gru_layers: int = 2,
     epochs: int = 80,
     batch_size: int = 64,
     lr: float = 1e-3,
     weight_decay: float = 5e-4,
     channels=(64, 128, 256, 512),
-    gru_hidden: int = 128,
-    gru_layers: int = 2,
     dropout: float = 0.40,
     pooling: str = "avg+max",
     label_smoothing: float = 0.05,
     norm: str | bool = True,
     specaug: bool = False,
     freq_mask_max: int = 4,
+    time_mask_max: int = 24,
     cache_dir: str = DEFAULT_CACHE,
+    test_cache_dir: str | None = None,
+    condition: str = "clean",
+    noise_type: str | None = None,
+    snr_db: float | None = None,
+    clean_baseline_exp: str | None = None,
     save_checkpoints: bool = True,
     seed: int = 42,
 ):
-    if mode not in ("mel", "fdlp", "fdlp_nonorm"):
-        raise ValueError(f"mode must be 'mel', 'fdlp', or 'fdlp_nonorm'; got {mode!r}")
+    if mode not in ("mel", "fdlp", "fdlp_nonorm", "fusion"):
+        raise ValueError(f"mode must be 'mel', 'fdlp', 'fdlp_nonorm', or 'fusion'; got {mode!r}")
+    if arch not in ("cnn2d", "bigru"):
+        raise ValueError(f"arch must be 'cnn2d' or 'bigru'; got {arch!r}")
     if not torch.cuda.is_available():
         raise RuntimeError("CUDA GPU required for US8K training sweep.")
 
     seed_everything(seed)
     device = torch.device("cuda")
+    is_noisy = (condition != "clean") or (test_cache_dir is not None)
+    eval_cache_dir = test_cache_dir if test_cache_dir is not None else cache_dir
+
     y_all = np.load(os.path.join(cache_dir, "y.npy"))
     folds_all = np.load(os.path.join(cache_dir, "folds.npy"))
-    src_arr = np.load(os.path.join(cache_dir, f"X_{mode}.npy"), mmap_mode="r")
-
     num_classes = int(y_all.max()) + 1
-    nbands = int(src_arr.shape[-2])
     unique_folds = np.sort(np.unique(folds_all))
+
+    needed = {"mel", "fdlp"} if mode == "fusion" else {mode}
+    train_src = {
+        m: np.load(os.path.join(cache_dir, f"X_{m}.npy"), mmap_mode="r")
+        for m in needed
+    }
+    eval_src = (
+        {
+            m: np.load(os.path.join(eval_cache_dir, f"X_{m}.npy"), mmap_mode="r")
+            for m in needed
+        }
+        if eval_cache_dir != cache_dir
+        else train_src
+    )
+    nbands = int(next(iter(train_src.values())).shape[-2])
 
     t0 = time.time()
     fold_accs, fold_f1s, fold_train_accs = [], [], []
@@ -307,20 +384,42 @@ def run_experiment(
         tr_mask = folds_all != fold
         te_mask = folds_all == fold
 
-        x_tr, x_te = standardize_fold_pair(
-            _to_nchw(src_arr[tr_mask]),
-            _to_nchw(src_arr[te_mask]),
-            mode=norm,
-        )
+        if mode == "fusion":
+            mel_tr, mel_te = standardize_fold_pair(
+                _to_nchw(train_src["mel"][tr_mask]),
+                _to_nchw(eval_src["mel"][te_mask]),
+                mode=norm,
+            )
+            fdlp_tr, fdlp_te = standardize_fold_pair(
+                _to_nchw(train_src["fdlp"][tr_mask]),
+                _to_nchw(eval_src["fdlp"][te_mask]),
+                mode=norm,
+            )
+            x_tr = np.concatenate([mel_tr, fdlp_tr], axis=1)
+            x_te = np.concatenate([mel_te, fdlp_te], axis=1)
+            del mel_tr, mel_te, fdlp_tr, fdlp_te
+        else:
+            x_tr, x_te = standardize_fold_pair(
+                _to_nchw(train_src[mode][tr_mask]),
+                _to_nchw(eval_src[mode][te_mask]),
+                mode=norm,
+            )
 
         if arch == "bigru":
             model = TunableBiGRU(
-                in_channels=x_tr.shape[1],
-                nbands=nbands,
+                input_dim=x_tr.shape[1] * x_tr.shape[2],
                 num_classes=num_classes,
-                hidden_size=gru_hidden,
-                num_layers=gru_layers,
+                gru_hidden=gru_hidden,
+                gru_layers=gru_layers,
                 dropout=dropout,
+            ).to(device)
+        elif mode == "fusion":
+            model = FusionCNN2D(
+                num_classes=num_classes,
+                fusion_type=fusion_type,
+                channels=channels,
+                dropout=dropout,
+                pooling=pooling,
             ).to(device)
         else:
             model = TunableCNN2D(
@@ -350,6 +449,7 @@ def run_experiment(
             weight_decay=weight_decay,
             use_specaug=specaug,
             freq_mask_max=freq_mask_max,
+            time_mask_max=time_mask_max,
             label_smoothing=label_smoothing,
             device=device,
         )
@@ -374,6 +474,7 @@ def run_experiment(
     oof_acc = round(100.0 * float(np.mean(oof_y_true == oof_y_pred)), 4)
     oof_f1 = round(100.0 * float(f1_score(oof_y_true, oof_y_pred, average="macro", zero_division=0)), 4)
 
+    os.makedirs(RESULTS_DIR, exist_ok=True)
     cm = confusion_matrix(oof_y_true, oof_y_pred)
     np.save(os.path.join(RESULTS_DIR, f"{exp_name}_cm.npy"), cm)
 
@@ -381,20 +482,31 @@ def run_experiment(
     std_acc = round(float(np.std(fold_accs)), 4)
     mean_f1 = round(float(np.mean(fold_f1s)), 4)
     mean_tr = round(float(np.mean(fold_train_accs)), 4)
-    rep_label = REP_LABELS.get((mode, arch), f"{mode} ({arch})")
+
+    clean_acc = lookup_clean_baseline_acc(clean_baseline_exp) if is_noisy else None
+    acc_delta = round(mean_acc - clean_acc, 4) if clean_acc is not None else None
 
     print(
-        f"\n[{exp_name}] {rep_label} | "
+        f"\n[{exp_name}] {REP_LABELS[(mode, arch)]} | "
+        f"Condition: {condition} | "
         f"10-Fold Mean Acc: {mean_acc:.2f}% +/- {std_acc:.2f}% | "
         f"Mean Macro F1: {mean_f1:.2f}% | OOF Acc: {oof_acc:.2f}% | "
-        f"Train Acc: {mean_tr:.2f}% ({elapsed}s)"
+        f"Train Acc: {mean_tr:.2f}%"
+        + (f" | Delta vs Clean: {acc_delta:+.2f} pp" if acc_delta is not None else "")
+        + f" ({elapsed}s)"
     )
 
     rec = {
         "exp_name": exp_name,
-        "representation": rep_label,
+        "representation": REP_LABELS[(mode, arch)],
         "mode": mode,
         "arch": arch,
+        "fusion_type": fusion_type if (mode == "fusion" and arch == "cnn2d") else None,
+        "condition": condition,
+        "noise_type": noise_type,
+        "snr_db": snr_db,
+        "clean_baseline_exp": clean_baseline_exp,
+        "acc_delta_vs_clean": acc_delta,
         "nbands": nbands,
         "mean_acc": mean_acc,
         "std_acc": std_acc,
@@ -410,80 +522,95 @@ def run_experiment(
         "lr": lr,
         "weight_decay": weight_decay,
         "channels": str(channels) if arch == "cnn2d" else None,
-        "gru_hidden": gru_hidden if arch == "bigru" else None,
         "dropout": dropout,
-        "pooling": pooling if arch == "cnn2d" else "attention",
+        "pooling": pooling if arch == "cnn2d" else "attn",
         "label_smoothing": label_smoothing,
         "norm": norm,
         "specaug": specaug,
     }
-    append_records([rec])
+
+    target_json = NOISY_LOG_JSON if is_noisy else LOG_JSON
+    target_csv = NOISY_LOG_CSV if is_noisy else LOG_CSV
+    append_records([rec], json_path=target_json, csv_path=target_csv)
     return rec
 
+
 def main():
-    parser = argparse.ArgumentParser(description="Run 10-fold UrbanSound8K benchmark sweep (Mel vs. FDLP).")
+    parser = argparse.ArgumentParser(description="Run 10-fold UrbanSound8K benchmark sweep.")
     parser.add_argument("--cache-dir", type=str, default=DEFAULT_CACHE)
+    parser.add_argument("--test-cache-dir", type=str, default=None)
+    parser.add_argument(
+        "--condition",
+        type=str,
+        default="clean",
+        choices=["clean", "clean_train_noisy_test", "noisy_train_test"],
+    )
+    parser.add_argument("--noise-type", type=str, default=None)
+    parser.add_argument("--snr-db", type=float, default=None)
     parser.add_argument("--epochs", type=int, default=80)
     parser.add_argument("--batch-size", type=int, default=64)
     parser.add_argument(
         "--modes",
         nargs="+",
-        choices=["mel", "fdlp", "fdlp_nonorm"],
-        default=["mel", "fdlp", "fdlp_nonorm"],
+        choices=["mel", "fdlp", "fdlp_nonorm", "fusion"],
+        default=["mel", "fdlp", "fdlp_nonorm", "fusion"],
     )
+    parser.add_argument("--fusion-type", type=str, default="gated", choices=["gated", "concat"])
     args = parser.parse_args()
 
-    nbands = int(np.load(os.path.join(args.cache_dir, "X_fdlp.npy"), mmap_mode="r").shape[-2])
-    suite = []
+    probe_name = "X_fdlp.npy" if os.path.exists(os.path.join(args.cache_dir, "X_fdlp.npy")) else "X_mel.npy"
+    nbands = int(np.load(os.path.join(args.cache_dir, probe_name), mmap_mode="r").shape[-2])
+    cond_suffix = ""
+    if args.condition != "clean":
+        noise_tag = f"_{args.noise_type}" if args.noise_type else ""
+        snr_tag = f"_{int(args.snr_db) if args.snr_db is not None and args.snr_db.is_integer() else args.snr_db}dB" if args.snr_db is not None else ""
+        cond_suffix = f"_{args.condition}{noise_tag}{snr_tag}"
 
+    suite = []
     if "mel" in args.modes:
+        clean_name = f"us8k_b{nbands}_mel_cnn2d_e{args.epochs}_avgmax_ls005_norm1"
         suite.append(dict(
-            exp_name=f"us8k_b{nbands}_mel_cnn2d_e{args.epochs}_avgmax_ls005_norm1",
+            exp_name=f"{clean_name}{cond_suffix}",
+            clean_baseline_exp=clean_name if args.condition != "clean" else None,
             mode="mel", arch="cnn2d", epochs=args.epochs, batch_size=args.batch_size,
             lr=1e-3, weight_decay=5e-4, dropout=0.40, norm=True,
         ))
-        suite.append(dict(
-            exp_name=f"us8k_b{nbands}_mel_bigru_e{args.epochs}_ls005_perband",
-            mode="mel", arch="bigru", epochs=args.epochs, batch_size=args.batch_size,
-            lr=1e-3, weight_decay=5e-4, dropout=0.35, norm="per_band",
-        ))
-
     if "fdlp" in args.modes:
+        clean_name = f"us8k_b{nbands}_fdlp_gainnorm1_cnn2d_e{args.epochs}_avgmax_ls005_norm1"
         suite.append(dict(
-            exp_name=f"us8k_b{nbands}_fdlp_gainnorm1_cnn2d_e{args.epochs}_avgmax_ls005_norm1",
+            exp_name=f"{clean_name}{cond_suffix}",
+            clean_baseline_exp=clean_name if args.condition != "clean" else None,
             mode="fdlp", arch="cnn2d", epochs=args.epochs, batch_size=args.batch_size,
             lr=1e-3, weight_decay=5e-4, dropout=0.40, norm=True,
         ))
-        suite.append(dict(
-            exp_name=f"us8k_b{nbands}_fdlp_gainnorm1_cnn2d_e{args.epochs}_avgmax_ls005_norm0",
-            mode="fdlp", arch="cnn2d", epochs=args.epochs, batch_size=args.batch_size,
-            lr=1e-3, weight_decay=5e-4, dropout=0.40, norm=False,
-        ))
-        suite.append(dict(
-            exp_name=f"us8k_b{nbands}_fdlp_gainnorm1_bigru_e{args.epochs}_ls005_perband",
-            mode="fdlp", arch="bigru", epochs=args.epochs, batch_size=args.batch_size,
-            lr=1e-3, weight_decay=5e-4, dropout=0.35, norm="per_band",
-        ))
-
     if "fdlp_nonorm" in args.modes:
+        clean_name = f"us8k_b{nbands}_fdlp_gainnorm0_cnn2d_e{args.epochs}_avgmax_ls005_norm1"
         suite.append(dict(
-            exp_name=f"us8k_b{nbands}_fdlp_gainnorm0_cnn2d_e{args.epochs}_avgmax_ls005_norm1",
+            exp_name=f"{clean_name}{cond_suffix}",
+            clean_baseline_exp=clean_name if args.condition != "clean" else None,
             mode="fdlp_nonorm", arch="cnn2d", epochs=args.epochs, batch_size=args.batch_size,
             lr=1e-3, weight_decay=5e-4, dropout=0.40, norm=True,
         ))
+    if "fusion" in args.modes:
+        clean_name = f"us8k_b{nbands}_fusion_{args.fusion_type}_cnn2d_e{args.epochs}_avgmax_ls005_norm1"
         suite.append(dict(
-            exp_name=f"us8k_b{nbands}_fdlp_gainnorm0_cnn2d_e{args.epochs}_avgmax_ls005_norm0",
-            mode="fdlp_nonorm", arch="cnn2d", epochs=args.epochs, batch_size=args.batch_size,
-            lr=1e-3, weight_decay=5e-4, dropout=0.40, norm=False,
-        ))
-        suite.append(dict(
-            exp_name=f"us8k_b{nbands}_fdlp_gainnorm0_bigru_e{args.epochs}_ls005_perband",
-            mode="fdlp_nonorm", arch="bigru", epochs=args.epochs, batch_size=args.batch_size,
-            lr=1e-3, weight_decay=5e-4, dropout=0.35, norm="per_band",
+            exp_name=f"{clean_name}{cond_suffix}",
+            clean_baseline_exp=clean_name if args.condition != "clean" else None,
+            mode="fusion", arch="cnn2d", fusion_type=args.fusion_type,
+            epochs=args.epochs, batch_size=args.batch_size,
+            lr=1e-3, weight_decay=5e-4, dropout=0.42, norm=True,
         ))
 
     for cfg in suite:
-        run_experiment(cache_dir=args.cache_dir, **cfg)
-        
+        run_experiment(
+            cache_dir=args.cache_dir,
+            test_cache_dir=args.test_cache_dir,
+            condition=args.condition,
+            noise_type=args.noise_type,
+            snr_db=args.snr_db,
+            **cfg,
+        )
+
+
 if __name__ == "__main__":
     main()
